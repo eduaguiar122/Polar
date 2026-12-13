@@ -4132,8 +4132,11 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     VkBufferView tbv = VK_NULL_HANDLE;
     uint64_t tb_ser = 0;   // (the primary binding-3 texel view's serial, for its slot record below)
     if (!view && isbuf && want_tbuf) {   // (g_tmu is not held here, as at view_of: the tbuf calls take the locks themselves; without demand the view stays NULL and the slot gets the null view below, 0 bytes and 0 copies)
+        // Set 1 binding 0 (TEX_POOL) is always declared as OpTypeImage %float 2D in SPIR-V; viewing R32-family integer
+        // buffer textures as their R32_SFLOAT twin (dim=1, DM_VK_POOL_TBUF_FLOAT=1) lets OpImageFetch + OpBitcast move
+        // raw 32-bit bits on Turnip instead of numerically converting int -> float (UE4 Niagara RadixSort in P3R Tartarus).
         int cls = vka_tex_id_class_rec(id);
-        uint8_t dim = 1 | (cls == 2 ? DMSH_VK_DIM_SINT : cls == 1 ? DMSH_VK_DIM_UINT : 0);   // the sampled pool slot's shape: 2D rows in the registration's numeric class
+        uint8_t dim = VKA_ENV("DM_VK_POOL_TBUF_FLOAT", 1) ? 1u : (uint8_t)(1 | (cls == 2 ? DMSH_VK_DIM_SINT : cls == 1 ? DMSH_VK_DIM_UINT : 0));
         if (cb && vka_tbuf_pending(id, dim)) vka_tbuf_refresh(id, dim, cb);
         view = vka_tbuf_image_view_ex(id, dim, &tb_serial);
         tb_view = view != VK_NULL_HANDLE;

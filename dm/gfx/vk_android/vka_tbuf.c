@@ -533,11 +533,12 @@ void vka_tbuf_touch_ids(const int *ids, int n, uint64_t cur_frame) {
     for (int base = 0; base < n; base += TOUCH_CHUNK) {
         int cn = n - base < TOUCH_CHUNK ? n - base : TOUCH_CHUNK, ne = 0;
         touch_ent ent[TOUCH_CHUNK];
+        int pool_flt = VKA_ENV("DM_VK_POOL_TBUF_FLOAT", 1) != 0;
         for (int i = 0; i < cn; i++) {
             tb_t t;
             if (!tb_of(ids[base + i], &t)) continue;
             int cls = vka_tex_id_class_rec(ids[base + i]);
-            uint8_t dim = (uint8_t)(1 | (cls == 2 ? DMSH_VK_DIM_SINT : cls == 1 ? DMSH_VK_DIM_UINT : 0));
+            uint8_t dim = pool_flt ? 1u : (uint8_t)(1 | (cls == 2 ? DMSH_VK_DIM_SINT : cls == 1 ? DMSH_VK_DIM_UINT : 0));
             ent[ne].t = t; ent[ne].vfmt = tbuf_view_fmt(t.f.view, dim); ne++;
         }
         if (!ne) continue;
