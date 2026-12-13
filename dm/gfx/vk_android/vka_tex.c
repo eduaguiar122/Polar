@@ -4865,9 +4865,10 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     {   // Stamp every live pool-read buffer texture used before the idle prune below: a PFB readback lags the
         // submission that read it, so a live copy's last stamp can be frames old while the GPU still reads its
         // slot — pruning it here nulls the slot and the geometry/lighting read through it vanishes for frames.
-        // Collect the PFB-demanded ids under g_tmu (slots holding tbuf copies, plus the dirty list), release
-        // it, then touch: touch resolves ids under g_tmu's own rules, never alongside g_mu.
-        int stk[256]; int *tids = stk; int tn = 0, tcap = 256, tfull = 0;
+        // Resolve the PFB-demanded buffer textures under one g_tmu hold (g_tbuf_slots is already unique, and
+        // g_tdirty entries whose binding-0 slot already holds a tbuf serial are skipped in O(1)), release g_tmu,
+        // then stamp all matching timgs under one g_mu hold (never nested).
+        vka_tbuf_touch_rec stk[256]; vka_tbuf_touch_rec *recs = stk; int tn = 0, tcap = 256, tfull = 0;
         pthread_mutex_lock(&g_tmu);
         if (g_pfb_st && !tfull) {
             for (int src = 0; src < 2 && !tfull; src++) {
@@ -4875,23 +4876,29 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                 for (int i = 0; i < sn && !tfull; i++) {
                     int id = src == 0 ? g_tbuf_slots[i] : g_tdirty[i];
                     if (id <= 0 || id >= (1 << 20) || !(g_pfb_st[id] & (PFB_TBUF_REF | PFB_WANT))) continue;
-                    int dup = 0;
-                    for (int j = 0; j < tn; j++) if (tids[j] == id) { dup = 1; break; }
-                    if (dup) continue;
+                    if (src == 1 && (uint32_t)id < g_sv[0].n && (g_sv[0].e[id].serial & (1ULL << 63))) continue;   // already visited via g_tbuf_slots
+                    treg_ent *ep = treg_ptr(id);
+                    if (!ep || !ep->t.serial || !ep->t.mem || !ep->t.d.width) continue;
+                    int target = ep->has_v && ep->v.set_target ? ep->v.target : ep->t.d.target;
+                    if (target != NVN_TEXTURE_TARGET_BUFFER || treg_dead(id, ep)) continue;
                     if (tn == tcap) {
                         int nc = tcap * 2;
-                        int *np = tids == stk ? malloc((size_t)nc * sizeof *np) : realloc(tids, (size_t)nc * sizeof *np);
+                        vka_tbuf_touch_rec *np = recs == stk ? malloc((size_t)nc * sizeof *np) : realloc(recs, (size_t)nc * sizeof *np);
                         if (!np) { tfull = 1; break; }   // (touch the prefix collected so far; the rest keeps its old stamp)
-                        if (tids == stk) memcpy(np, stk, (size_t)tn * sizeof *np);
-                        tids = np; tcap = nc;
+                        if (recs == stk) memcpy(np, stk, (size_t)tn * sizeof *np);
+                        recs = np; tcap = nc;
                     }
-                    tids[tn++] = id;
+                    recs[tn++] = (vka_tbuf_touch_rec){
+                        (uint64_t)(uintptr_t)ep->t.mem,
+                        ep->t.d.width,
+                        ep->has_v && ep->v.set_format ? ep->v.format : ep->t.d.format,
+                    };
                 }
             }
         }
         pthread_mutex_unlock(&g_tmu);
-        if (tn) vka_tbuf_touch_ids(tids, tn, cur_frame);
-        if (tids != stk) free(tids);
+        if (tn) vka_tbuf_touch_recs(recs, tn, cur_frame);
+        if (recs != stk) free(recs);
     }
     vka_tbuf_prune_idle(cur_frame, 0);
     ntret = vka_tbuf_take_retired(&tret);

@@ -287,7 +287,7 @@ VkBufferView vka_tbuf_null_view(void) {
 }
 
 // ---------- Images of buffer textures ----------
-typedef struct { uint64_t addr, bytes, last, copied_frame, hash, last_copied, srefreshes, dirty_stamp; uint32_t elems, w, h, last_nruns; int id, format, is2d, laid, dirty, hash_ok, sparse, need_clear; VkFormat vfmt; VkImage img; VkDeviceMemory mem; VkImageView v; uint64_t serial, alloc_bytes; uint64_t head_hash, dirty_fence; uint8_t dyn_streak, dyn_cool; uint64_t dyn_fr; } timg;   // head_hash/dirty_fence: the last copy's head hash and the fence its dirtying write was recorded under (vka_tbuf_hash.h skip); dyn_*: adaptive hash-backoff state (vka_tbuf_hash.h, under g_mu)
+typedef struct { uint64_t addr, bytes, last, copied_frame, hash, last_copied, srefreshes, dirty_stamp; uint32_t elems, w, h, last_nruns; int id, format, is2d, laid, dirty, hash_ok, sparse, need_clear; VkFormat vfmt; VkImage img; VkDeviceMemory mem; VkImageView v; uint64_t serial, alloc_bytes; uint64_t head_hash, dirty_fence; uint8_t dyn_streak, dyn_cool, in_tex_pool; uint64_t dyn_fr; } timg;   // head_hash/dirty_fence: the last copy's head hash and the fence its dirtying write was recorded under (vka_tbuf_hash.h skip); dyn_*: adaptive hash-backoff state (vka_tbuf_hash.h, under g_mu); in_tex_pool: 1 once bound into Set 1 binding 0 (TEX_POOL)
 static timg g_i[NIMG]; static _Atomic int g_ni, g_nsparse;
 static _Atomic uint64_t g_timg_serial = 1;      // next timg serial (tagged with the top bit when made: never a vka_img serial in the bindless slot record)
 static _Atomic uint64_t g_tbuf_cached_bytes;    // timg bytes live in g_i (drops at eviction enqueue, before the GPU fence: the budget loop must not over-evict)
@@ -371,11 +371,42 @@ void vka_tbuf_wrote(uint64_t addr, uint64_t n) {
 // correctness). Entries are removed by vka_tbuf_pool_untrack when the slot is cleared (vka_tex_prepare), never by segment
 // generation: vka_seg_gen moves on unrelated pool frees, and these spans are long-lived. Own mutex, never nested with g_tmu
 // or g_mu (the strict g_tmu/g_mu non-nesting invariant).
-enum { NPOOLSPAN = 256 };
+enum { NPOOLSPAN = 1024 };
 typedef struct { int id; uint64_t addr, bytes; } poolspan;
+typedef struct { uint64_t lo, hi; } ps_range;
 static pthread_mutex_t g_ps_mu = PTHREAD_MUTEX_INITIALIZER;
 static poolspan g_poolspans[NPOOLSPAN]; static int g_poolspans_n, g_poolspans_overflow, g_poolspans_rr;
 static _Atomic int g_pool_tbuf_dirty;
+static int ps_cmp(const void *a, const void *b) {
+    uint64_t la = ((const ps_range *)a)->lo, lb = ((const ps_range *)b)->lo;
+    return la < lb ? -1 : la > lb ? 1 : 0;
+}
+static int ps_merge(const poolspan *spans, int n, ps_range *out) {
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        if (!spans[i].bytes) continue;
+        uint64_t lo = spans[i].addr, hi = lo + spans[i].bytes;
+        if (hi < lo) hi = ~0ull;
+        out[m++] = (ps_range){lo, hi};
+    }
+    if (m <= 1) return m;
+    qsort(out, (size_t)m, sizeof out[0], ps_cmp);
+    int k = 0;
+    for (int i = 1; i < m; i++) {
+        if (out[i].lo <= out[k].hi) { if (out[i].hi > out[k].hi) out[k].hi = out[i].hi; }
+        else out[++k] = out[i];
+    }
+    return k + 1;
+}
+static inline int ps_overlaps(const ps_range *r, int nr, uint64_t a, uint64_t b) {
+    int lo = 0, hi = nr;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (r[mid].hi <= a) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < nr && r[lo].lo < b;
+}
 void vka_tbuf_pool_track(int id, uint64_t addr, uint64_t bytes) {
     if (!id || !addr || !bytes) return;
     pthread_mutex_lock(&g_ps_mu);
@@ -394,11 +425,64 @@ void vka_tbuf_wrote_pool(void) {
     poolspan spans[NPOOLSPAN]; int n, ovf;
     pthread_mutex_lock(&g_ps_mu);
     n = g_poolspans_n; ovf = g_poolspans_overflow;
-    memcpy(spans, g_poolspans, (size_t)n * sizeof spans[0]);
+    if (!ovf && n) memcpy(spans, g_poolspans, (size_t)n * sizeof spans[0]);
     pthread_mutex_unlock(&g_ps_mu);
-    for (int i = 0; i < n; i++) vka_tbuf_wrote(spans[i].addr, spans[i].bytes);
-    if (ovf) vka_tbuf_wrote(0, ~0ull);   // a tracked span was overwritten away: dirty everything, as before tracking existed
-    if (n || ovf) atomic_store_explicit(&g_pool_tbuf_dirty, 1, memory_order_release);
+    if (!n && !ovf) return;
+    int ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
+    int ntc = atomic_load_explicit(&g_ntcopy, memory_order_relaxed);
+    if (!ni && !ntc) return;
+    ps_range merged[NPOOLSPAN]; int nm = 0;
+    if (!ovf) {
+        nm = ps_merge(spans, n, merged);
+        if (!nm) return;
+    }
+    uint64_t s_lo = ovf ? 0 : merged[0].lo, s_hi = ovf ? ~0ull : merged[nm - 1].hi;
+    pthread_mutex_lock(&g_mu);
+    int hit = 0, pool_hit = 0;
+    uint64_t dfence = vka_fence_last() + 1;
+    if (g_i_hi && (ovf || (s_lo < g_i_hi && g_i_lo < s_hi))) {
+        ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
+        for (int i = 0; i < ni; i++) {
+            timg *x = &g_i[i];
+            if (!x->img) continue;
+            uint64_t xa = x->addr, xe = xa + x->bytes;
+            if (ovf || (xa < s_hi && s_lo < xe && ps_overlaps(merged, nm, xa, xe))) {
+                x->dirty = 1;
+                if (dfence > x->dirty_fence) x->dirty_fence = dfence;
+                hit = 1;
+                if (x->in_tex_pool && !x->sparse) pool_hit = 1;
+            }
+        }
+    }
+    if (!ovf && atomic_load_explicit(&g_nsparse, memory_order_relaxed)) {
+        ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
+        for (int i = 0; i < ni; i++) {
+            timg *x = &g_i[i];
+            if (!x->img || !x->sparse) continue;
+            uint64_t xa = x->addr, xe = xa + x->bytes;
+            if (xa < s_hi && s_lo < xe && ps_overlaps(merged, nm, xa, xe)) continue;
+            for (int k = 0; k < nm; k++) {
+                if (vka_vmap_overlaps_phys(merged[k].lo, merged[k].hi - merged[k].lo, xa, xe)) {
+                    x->dirty = 1;
+                    if (dfence > x->dirty_fence) x->dirty_fence = dfence;
+                    hit = 1;
+                    g_tb_phys_alias++;
+                    break;
+                }
+            }
+        }
+    }
+    if (g_tc_hi && (ovf || (s_lo < g_tc_hi && g_tc_lo < s_hi))) {
+        ntc = atomic_load_explicit(&g_ntcopy, memory_order_relaxed);
+        for (int i = 0; i < ntc; i++) {
+            if (!g_tcopy[i].range) continue;
+            uint64_t ta = g_tcopy[i].addr, te = ta + g_tcopy[i].range;
+            if (ovf || (ta < s_hi && s_lo < te && ps_overlaps(merged, nm, ta, te))) { g_tcopy[i].range = 0; hit = 1; }
+        }
+    }
+    if (hit) atomic_fetch_add_explicit(&g_twrote_gen, 1, memory_order_release);
+    pthread_mutex_unlock(&g_mu);
+    if (pool_hit) atomic_store_explicit(&g_pool_tbuf_dirty, 1, memory_order_release);
 }
 int vka_tbuf_pool_dirty(void) {
     return VKA_ENV("DM_VK_TBUF_POOL_SYNC", 1) && atomic_load_explicit(&g_pool_tbuf_dirty, memory_order_acquire) != 0;
@@ -526,6 +610,21 @@ static timg *img_find(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
 // ids are resolved without g_mu (tb_of and vka_tex_id_class_rec take g_tmu, never held with g_mu; the class
 // gives the pool slot's 2D shape and view format, as write_tex computes them) in bounded chunks, then stamped
 // under one g_mu hold per chunk. An id with no copy (or whose copy went) is a no-op here.
+void vka_tbuf_touch_recs(const vka_tbuf_touch_rec *recs, int n, uint64_t cur_frame) {
+    if (!recs || n <= 0 || !cur_frame) return;
+    int pool_flt = VKA_ENV("DM_VK_POOL_TBUF_FLOAT", 1) != 0;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < n; i++) {
+        vka_fmt f;
+        if (!recs[i].elems || !vka_fmt_of(recs[i].format, &f) || f.bw != 1 || f.bh != 1 || f.kind >= 3 || !f.bpb) continue;
+        uint8_t dim = pool_flt ? 1u : (uint8_t)(1 | (f.kind == 2 ? DMSH_VK_DIM_SINT : f.kind == 1 ? DMSH_VK_DIM_UINT : 0));
+        VkFormat vfmt = tbuf_view_fmt(f.view, dim);
+        tb_t t = {.addr = recs[i].addr, .elems = recs[i].elems, .format = recs[i].format};
+        timg *x = img_find(&t, 1, vfmt);
+        if (x && x->last < cur_frame) x->last = cur_frame;
+    }
+    pthread_mutex_unlock(&g_mu);
+}
 void vka_tbuf_touch_ids(const int *ids, int n, uint64_t cur_frame) {
     if (!ids || n <= 0 || !cur_frame) return;
     enum { TOUCH_CHUNK = 64 };
@@ -576,7 +675,7 @@ static timg *img_make(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = t->f.vk != vfmt ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, .imageType = is2d ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_1D,
                             .format = t->f.vk, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
-    timg x = {t->addr, t->bytes, 0, 0, 0, 0, 0, 0, t->elems, w, h, 0, t->id, t->format, is2d, 0, 1, 0, 0, 0, vfmt, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0, 0, 0, 0, 0};   // (head_hash, dirty_fence, dyn_streak, dyn_cool, dyn_fr start at 0)
+    timg x = {t->addr, t->bytes, 0, 0, 0, 0, 0, 0, t->elems, w, h, 0, t->id, t->format, is2d, 0, 1, 0, 0, 0, vfmt, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0, 0, 0, 0, 0, 0};   // (head_hash, dirty_fence, dyn_streak, dyn_cool, in_tex_pool, dyn_fr start at 0)
     uint64_t alloc_size = 0;
     VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &x.img);
     if (!r) {
@@ -1045,22 +1144,23 @@ void vka_tbuf_refresh_pool_dirty(VkCommandBuffer cb) {
     poolspan spans[NPOOLSPAN]; int nsp, ovf;
     pthread_mutex_lock(&g_ps_mu);
     nsp = g_poolspans_n; ovf = g_poolspans_overflow;
-    memcpy(spans, g_poolspans, (size_t)nsp * sizeof spans[0]);
+    if (!ovf && nsp) memcpy(spans, g_poolspans, (size_t)nsp * sizeof spans[0]);
     pthread_mutex_unlock(&g_ps_mu);
     if (!nsp && !ovf) return;
+    ps_range merged[NPOOLSPAN]; int nm = 0;
+    if (!ovf) {
+        nm = ps_merge(spans, nsp, merged);
+        if (!nm) return;
+    }
+    uint64_t s_lo = ovf ? 0 : merged[0].lo, s_hi = ovf ? ~0ull : merged[nm - 1].hi;
     uint64_t fr = vka_frame() + 1;
     int did = 0;
     pthread_mutex_lock(&g_mu);
     int ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
     for (int i = 0; i < ni; i++) {
         timg *x = &g_i[i];
-        if (!x->img || !x->dirty || x->sparse) continue;
-        int hit = ovf;
-        if (!hit) {
-            uint64_t xend = x->addr + x->bytes;
-            for (int k = 0; k < nsp; k++)
-                if (spans[k].addr < xend && x->addr < spans[k].addr + spans[k].bytes) { hit = 1; break; }
-        }
+        if (!x->img || !x->dirty || !x->in_tex_pool || x->sparse) continue;
+        int hit = ovf || (x->addr < s_hi && s_lo < x->addr + x->bytes && ps_overlaps(merged, nm, x->addr, x->addr + x->bytes));
         if (!hit) continue;
         vka_fmt f; if (!vka_fmt_of(x->format, &f) || !f.bpb) continue;
         uint64_t n = x->is2d ? x->elems : x->w, bytes = n * f.bpb;
@@ -1095,7 +1195,7 @@ VkImageView vka_tbuf_image_view_ex(int id, uint8_t dim, uint64_t *serial_out) {
     VkFormat vfmt = tbuf_view_fmt(t.f.view, dim);
     pthread_mutex_lock(&g_mu);
     timg *x = img_find(&t, is2d, vfmt); VkImageView v = VK_NULL_HANDLE;
-    if (x && x->copied_frame) { x->last = vka_frame() + 1; v = x->v; if (serial_out) *serial_out = x->serial; }
+    if (x && x->copied_frame) { x->last = vka_frame() + 1; v = x->v; if (serial_out) { *serial_out = x->serial; x->in_tex_pool = 1; } }
     pthread_mutex_unlock(&g_mu);
     return v;
 }

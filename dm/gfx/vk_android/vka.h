@@ -500,7 +500,9 @@ VkImageView vka_tbuf_image_view(int id, uint8_t dim);   // that image's view (af
 VkImageView vka_tbuf_image_view_ex(int id, uint8_t dim, uint64_t *serial_out);   // the same, with the timg's unique serial (top bit set: never a vka_img serial) for the bindless slot record
 typedef struct { VkImageView view; uint64_t serial; void *payload; } vka_tbuf_retire;   // one evicted timg awaiting its bindless-slot nulling (vka_tbuf_prune_idle / take / finish below)
 void vka_tbuf_prune_idle(uint64_t cur_frame, int urgent);   // evict idle timg copies over the byte budget (all idle when urgent) into the pending-retire queue; takes no lock of vka_tex.c's
+typedef struct { uint64_t addr; uint32_t elems; int format; } vka_tbuf_touch_rec;   // pre-resolved live buffer texture (from vka_tex_prepare under g_tmu) for lock-free-of-g_tmu touching
 void vka_tbuf_touch_ids(const int *ids, int n, uint64_t cur_frame);   // stamp the sampled-image copies of buffer textures ids used at cur_frame (vka_tex_prepare: PFB-live ids, before the idle prune); resolves ids without g_mu (tb_of/vka_tex_id_class_rec take g_tmu), then stamps under g_mu in chunks
+void vka_tbuf_touch_recs(const vka_tbuf_touch_rec *recs, int n, uint64_t cur_frame);   // same, from pre-resolved records (1 g_mu hold, 0 g_tmu locks)
 int vka_tbuf_take_retired(vka_tbuf_retire **out);   // swap out the pending-retire queue (caller owns it, frees with vka_tbuf_finish_retired); returns the count
 void vka_tbuf_finish_retired(vka_tbuf_retire *list, int n);   // destroy each retired timg after the next fence (+1) and free list; call only once no bindless slot names its view
 uint64_t vka_tbuf_bytes(int *n);   // live timg device-memory bytes (and count when n given); lock-free atomics, safe under any lock
