@@ -506,6 +506,8 @@ void vka_tbuf_finish_retired(vka_tbuf_retire *list, int n);   // destroy each re
 uint64_t vka_tbuf_bytes(int *n);   // live timg device-memory bytes (and count when n given); lock-free atomics, safe under any lock
 void vka_tbuf_peek_info(int id, uint8_t dim, char *buf, size_t n);   // DM_VK_TEX_PEEK: the cached timg state of buffer texture id read as shape dim, one line (vka_tbuf.c)
 void vka_tbuf_wrote(uint64_t addr, uint64_t n);     // GPU work that writes guest memory [addr, addr+n) was recorded (vka_tex.c gw_add): images of buffer textures over it are copied again at their next use
+int vka_tbuf_pool_dirty(void);                      // 1 if an IMG_POOL write dirtied pool buffer copies since the last pool refresh (fast atomic check)
+void vka_tbuf_refresh_pool_dirty(VkCommandBuffer cb); // DM_VK_TBUF_POOL_SYNC: refreshes dirty sampled copies over binding-3 spans before a TEX_POOL reader (outside a render pass)
 void vka_tbuf_sub_begin(void);                      // submission start: resets per-submission unaligned texel buffer scratch copy cache
 uint64_t vka_tbuf_wrote_gen(void);                  // monotonic generation bumped when a GPU write overlaps a cached buffer texture
 int vka_tex_id_pending(int id);                     // texture ID id is registered and its image is not made yet (its first use records commands)
@@ -560,6 +562,7 @@ typedef struct vka_shader {
     uint8_t memu;                       // such a form itself: 1 a task / mesh shader as compute (the arena, records and push constant in its layout), 2 a generated vertex shader (the arena)
     uint8_t has_ubo_ind;                // 1 if any binding record reads a handle or pointer from a uniform buffer (*_UBO)
     uint8_t has_pool_tbuf_rw;           // 1 if any binding record is a writable Set 1 binding 3 pool texel buffer (IMG_POOL STORAGE_TEXEL_BUFFER RW)
+    uint8_t has_pool_tex;               // 1 if any binding record reads Set 1 binding 0 (DMSH_VK_KIND_TEX_POOL)
     uint16_t tp_ubo_mask;               // bitmask of uniform buffer slots (< 16) holding VKA_BF_TABPOOL handle tables
     uint64_t chash;                     // its library entry's hash (vka_shlib_entry_hash), for the pipeline cache's stamp (vka_pso.c); 0 = not in the library
     struct vka_shader *mono_peer;       // un-remapped peer shader (no 4-set opDecorate DescriptorSet remap) for 1-set monolithic pipelines

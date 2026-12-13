@@ -2872,6 +2872,12 @@ static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], in
         }
     }
     if (ntb) vka_tbuf_refresh_many(tb_ids, tb_dims, ntb, g_cb);   // DM_VK_TBUF_BATCH: one barrier pair for the draw's buffer-texture copies (still outside any pass: make_images runs before rp_begin, or after rp_end on a split)
+    if (vka_tbuf_pool_dirty()) {
+        for (int st = 0; st < VKA_NSTAGE; st++) {
+            if (!sh[st] || (st == 1 && d->rast_discard)) continue;
+            if (sh[st]->has_pool_tex) { any = 1; if (dry) return 1; vka_tbuf_refresh_pool_dirty(g_cb); break; }
+        }
+    }
     return any;
 }
 
@@ -4880,6 +4886,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
             }
         }
         if (ntb) vka_tbuf_refresh_many(tb_ids, tb_dims, ntb, g_cb);
+        if (sh[5]->has_pool_tex) vka_tbuf_refresh_pool_dirty(g_cb);
     }
     if (!bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) { g_skipped++; return; }
     if (V.fb_loop) vka_tex_fb_loop_take();

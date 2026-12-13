@@ -375,6 +375,7 @@ enum { NPOOLSPAN = 256 };
 typedef struct { int id; uint64_t addr, bytes; } poolspan;
 static pthread_mutex_t g_ps_mu = PTHREAD_MUTEX_INITIALIZER;
 static poolspan g_poolspans[NPOOLSPAN]; static int g_poolspans_n, g_poolspans_overflow, g_poolspans_rr;
+static _Atomic int g_pool_tbuf_dirty;
 void vka_tbuf_pool_track(int id, uint64_t addr, uint64_t bytes) {
     if (!id || !addr || !bytes) return;
     pthread_mutex_lock(&g_ps_mu);
@@ -397,6 +398,10 @@ void vka_tbuf_wrote_pool(void) {
     pthread_mutex_unlock(&g_ps_mu);
     for (int i = 0; i < n; i++) vka_tbuf_wrote(spans[i].addr, spans[i].bytes);
     if (ovf) vka_tbuf_wrote(0, ~0ull);   // a tracked span was overwritten away: dirty everything, as before tracking existed
+    if (n || ovf) atomic_store_explicit(&g_pool_tbuf_dirty, 1, memory_order_release);
+}
+int vka_tbuf_pool_dirty(void) {
+    return VKA_ENV("DM_VK_TBUF_POOL_SYNC", 1) && atomic_load_explicit(&g_pool_tbuf_dirty, memory_order_acquire) != 0;
 }
 void vka_tbuf_vmap(uint64_t addr, uint64_t n, int unmap) {
     if (!n) return;
@@ -1029,6 +1034,58 @@ void vka_tbuf_refresh_many(const int *ids, const uint8_t *dims, int n, VkCommand
     vka_barrier(cb);   // the copies before the reads
     pthread_mutex_unlock(&g_mu);
     for (int i = 0; i < nfb; i++) vka_tbuf_refresh(fb_ids[i], fb_dims[i], cb);
+}
+// DM_VK_TBUF_POOL_SYNC (live, default 1): refresh dirty sampled buffer-texture copies (timg) overlapping
+// Set 1 binding 3 (IMG_POOL) writable spans before a subsequent shader reads them through Set 1 binding 0
+// (TEX_POOL) in the same submission (e.g. UE4 Niagara 4-pass RadixSort chaining IMG_POOL writes -> TEX_POOL reads).
+void vka_tbuf_refresh_pool_dirty(VkCommandBuffer cb) {
+    if (!cb || !VKA_ENV("DM_VK_TBUF_POOL_SYNC", 1)) return;
+    if (!atomic_exchange_explicit(&g_pool_tbuf_dirty, 0, memory_order_acq_rel)) return;
+    poolspan spans[NPOOLSPAN]; int nsp, ovf;
+    pthread_mutex_lock(&g_ps_mu);
+    nsp = g_poolspans_n; ovf = g_poolspans_overflow;
+    memcpy(spans, g_poolspans, (size_t)nsp * sizeof spans[0]);
+    pthread_mutex_unlock(&g_ps_mu);
+    if (!nsp && !ovf) return;
+    uint64_t fr = vka_frame() + 1;
+    int did = 0;
+    pthread_mutex_lock(&g_mu);
+    int ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
+    for (int i = 0; i < ni; i++) {
+        timg *x = &g_i[i];
+        if (!x->img || !x->dirty || x->sparse) continue;
+        int hit = ovf;
+        if (!hit) {
+            uint64_t xend = x->addr + x->bytes;
+            for (int k = 0; k < nsp; k++)
+                if (spans[k].addr < xend && x->addr < spans[k].addr + spans[k].bytes) { hit = 1; break; }
+        }
+        if (!hit) continue;
+        vka_fmt f; if (!vka_fmt_of(x->format, &f) || !f.bpb) continue;
+        uint64_t n = x->is2d ? x->elems : x->w, bytes = n * f.bpb;
+        VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0;
+        if (!bytes || vka_addr_run(x->addr, bytes, &buf, &off) != bytes || (off % f.bpb)) continue;
+        if (!did) vka_barrier(cb);   // wait for preceding IMG_POOL shader writes before reading guest memory
+        if (!x->laid) {
+            VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                      .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img,
+                                      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+            x->laid = 1;
+        }
+        tb_t t = {.id = x->id, .format = x->format, .addr = x->addr, .bytes = bytes, .elems = x->elems, .f = f};
+        tbuf_emit_b2i_locked(cb, x->id, buf, off, bytes, x, &t, x->is2d);
+        x->copied_frame = fr; x->dirty = 0; x->need_clear = 0; x->last = fr;
+        x->hash = 0; x->head_hash = 0; x->hash_ok = 0;   // GPU write is in flight: never stamp a CPU hash
+        g_tb_copied++; g_tref_gen++;
+        did++;
+    }
+    if (did) {
+        vka_barrier(cb);   // make refreshed TEX_POOL copies visible to subsequent shader reads
+        static int pnoted;
+        if (!pnoted++) VLOG("buffer textures: refreshed %d dirty TEX_POOL buffer copy(ies) after IMG_POOL write (DM_VK_TBUF_POOL_SYNC=0 off)", did);
+    }
+    pthread_mutex_unlock(&g_mu);
 }
 VkImageView vka_tbuf_image_view_ex(int id, uint8_t dim, uint64_t *serial_out) {
     if (serial_out) *serial_out = 0;
