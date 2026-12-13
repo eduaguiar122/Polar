@@ -817,8 +817,7 @@ static void tbuf_verify_done(void *a) {
 }
 static void tbuf_verify_record_locked(VkCommandBuffer cb, int id, VkDeviceSize off, const timg *x, const tb_t *t, int is2d) {
     int ve = VKA_ENV("DM_VK_TBUF_VERIFY", 0);
-    if (!is2d || !ve || t->elems <= ROW || t->f.bpb != 4) return;
-    if (ve > 1 && vka_frame() < (uint64_t)ve) return;
+    if (!is2d || ve != 1 || t->elems <= ROW || t->f.bpb != 4) return;
     static _Atomic int nver;
     if (atomic_load_explicit(&nver, memory_order_relaxed) >= 8) return;
     uint32_t r0[64], r1[64];
@@ -1096,6 +1095,48 @@ void vka_tbuf_refresh_many(const int *ids, const uint8_t *dims, int n, VkCommand
     pthread_mutex_unlock(&g_mu);
     for (int i = 0; i < nfb; i++) vka_tbuf_refresh(fb_ids[i], fb_dims[i], cb);
 }
+typedef struct {
+    VkBuffer buf; VkDeviceMemory mem; void *ptr;
+    uint64_t fr, addr; int call, id, fmt; uint32_t elems, w, h; VkFormat vfmt;
+} ps_snap_job;
+static void ps_snap_done(void *a) {
+    ps_snap_job *j = a;
+    const uint32_t *w = (const uint32_t *)j->ptr;
+    VLOG("tbuf pool-sync: frame %llu call #%d id=%d addr=%#llx elems=%u fmt=%#x vfmt=%d %ux%u: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
+         (unsigned long long)j->fr, j->call, j->id, (unsigned long long)j->addr, j->elems, j->fmt, (int)j->vfmt, j->w, j->h,
+         w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+    if (j->mem) vk.vkUnmapMemory(V.dev, j->mem);
+    if (j->buf) vk.vkDestroyBuffer(V.dev, j->buf, NULL);
+    if (j->mem) vk.vkFreeMemory(V.dev, j->mem, NULL);
+    free(j);
+}
+static void ps_snap_record_locked(VkCommandBuffer cb, int call, VkBuffer buf, VkDeviceSize off, uint64_t bytes, const timg *x) {
+    if (bytes < 64) return;
+    static _Atomic int nsnap;
+    if (atomic_load_explicit(&nsnap, memory_order_relaxed) >= 60) return;
+    if (atomic_fetch_add(&nsnap, 1) >= 60) return;
+    ps_snap_job *j = calloc(1, sizeof *j);
+    if (!j) return;
+    j->fr = vka_frame(); j->call = call; j->id = x->id; j->addr = x->addr; j->elems = x->elems; j->fmt = x->format; j->vfmt = x->vfmt; j->w = x->w; j->h = x->h;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkResult r = vk.vkCreateBuffer(V.dev, &bi, NULL, &j->buf);
+    if (!r) {
+        VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, j->buf, &mr);
+        uint32_t ty = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = ty};
+        r = ty == UINT32_MAX ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vk.vkAllocateMemory(V.dev, &ai, NULL, &j->mem);
+        if (!r) r = vk.vkBindBufferMemory(V.dev, j->buf, j->mem, 0);
+        if (!r) r = vk.vkMapMemory(V.dev, j->mem, 0, 64, 0, &j->ptr);
+    }
+    if (r || !j->ptr) {
+        if (j->buf) vk.vkDestroyBuffer(V.dev, j->buf, NULL);
+        if (j->mem) vk.vkFreeMemory(V.dev, j->mem, NULL);
+        free(j); return;
+    }
+    VkBufferCopy bc = {off, 0, 64};
+    vk.vkCmdCopyBuffer(cb, buf, j->buf, 1, &bc);
+    vka_after(vka_fence_last() + 1, ps_snap_done, j);
+}
 // DM_VK_TBUF_POOL_SYNC (live, default 1): refresh dirty sampled buffer-texture copies (timg) overlapping
 // Set 1 binding 3 (IMG_POOL) writable spans before a subsequent shader reads them through Set 1 binding 0
 // (TEX_POOL) in the same submission (e.g. UE4 Niagara 4-pass RadixSort chaining IMG_POOL writes -> TEX_POOL reads).
@@ -1109,6 +1150,10 @@ void vka_tbuf_refresh_pool_dirty(VkCommandBuffer cb) {
     pthread_mutex_unlock(&g_ps_mu);
     if (!nsp && !ovf) return;
     uint64_t fr = vka_frame() + 1;
+    int ve = VKA_ENV("DM_VK_TBUF_VERIFY", 0);
+    int snap = ve > 1 && vka_frame() == (uint64_t)ve;
+    static _Atomic int pcall;
+    int call_no = snap ? atomic_fetch_add(&pcall, 1) + 1 : 0;
     int did = 0;
     pthread_mutex_lock(&g_mu);
     int ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
@@ -1127,6 +1172,7 @@ void vka_tbuf_refresh_pool_dirty(VkCommandBuffer cb) {
         VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize off = 0;
         if (!bytes || vka_addr_run(x->addr, bytes, &buf, &off) != bytes || (off % f.bpb)) continue;
         if (!did) vka_barrier(cb);   // wait for preceding IMG_POOL shader writes before reading guest memory
+        if (snap) ps_snap_record_locked(cb, call_no, buf, off, bytes, x);
         if (!x->laid) {
             VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                                       .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img,
