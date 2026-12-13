@@ -573,9 +573,11 @@ static timg *img_make(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
         tbuf_span_locked();
         slot = v;
     }
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (VKA_ENV("DM_VK_TBUF_VERIFY", 0)) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = t->f.vk != vfmt ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, .imageType = is2d ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_1D,
                             .format = t->f.vk, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+                            .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     timg x = {t->addr, t->bytes, 0, 0, 0, 0, 0, 0, t->elems, w, h, 0, t->id, t->format, is2d, 0, 1, 0, 0, 0, vfmt, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0, 0, 0, 0, 0};   // (head_hash, dirty_fence, dyn_streak, dyn_cool, dyn_fr start at 0)
     uint64_t alloc_size = 0;
     VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &x.img);
@@ -793,6 +795,61 @@ static VkBuffer tbuf_align_ensure_locked(uint64_t need) {   // (g_mu held)
     g_align_buf = nb; g_align_mem = nm; g_align_cap = sz;
     return g_align_buf;
 }
+// DM_VK_TBUF_VERIFY (diagnostic, restart, default 0): async readback of the first few 2D multi-row R32F timg copies
+// (e.g. Niagara 16384x16) to compare GPU image contents (row 0 and row 1, 64 words each) byte-for-byte against guest RAM.
+typedef struct {
+    VkBuffer buf; VkDeviceMemory mem; void *ptr;
+    int id; uint32_t w, h; uint64_t off;
+    uint32_t cpu[128];
+} tbuf_verify_job;
+static void tbuf_verify_done(void *a) {
+    tbuf_verify_job *j = a;
+    const uint32_t *gpu = (const uint32_t *)j->ptr;
+    int d0 = 0, d1 = 0, fi = -1; uint32_t fg = 0, fc = 0;
+    for (int i = 0; i < 64; i++) if (gpu[i] != j->cpu[i]) { if (fi < 0) { fi = i; fg = gpu[i]; fc = j->cpu[i]; } d0++; }
+    for (int i = 0; i < 64; i++) if (gpu[64 + i] != j->cpu[64 + i]) { if (fi < 0) { fi = 64 + i; fg = gpu[64 + i]; fc = j->cpu[64 + i]; } d1++; }
+    VLOG("tbuf verify ID %d (%ux%u off %#llx): row0_diff=%d/64 row1_diff=%d/64 (first idx=%d gpu=%08x cpu=%08x; r0 gpu=%08x %08x cpu=%08x %08x)",
+         j->id, j->w, j->h, (unsigned long long)j->off, d0, d1, fi, fg, fc, gpu[0], gpu[1], j->cpu[0], j->cpu[1]);
+    if (j->mem) vk.vkUnmapMemory(V.dev, j->mem);
+    if (j->buf) vk.vkDestroyBuffer(V.dev, j->buf, NULL);
+    if (j->mem) vk.vkFreeMemory(V.dev, j->mem, NULL);
+    free(j);
+}
+static void tbuf_verify_record_locked(VkCommandBuffer cb, int id, VkDeviceSize off, const timg *x, const tb_t *t, int is2d) {
+    if (!is2d || !VKA_ENV("DM_VK_TBUF_VERIFY", 0) || t->elems <= ROW || t->f.bpb != 4) return;
+    static _Atomic int nver;
+    if (atomic_load_explicit(&nver, memory_order_relaxed) >= 8) return;
+    uint32_t r0[64], r1[64];
+    if (!vka_cpu_read(t->addr, r0, sizeof r0) || !vka_cpu_read(t->addr + (uint64_t)ROW * 4, r1, sizeof r1)) return;
+    if (atomic_fetch_add(&nver, 1) >= 8) return;
+    tbuf_verify_job *j = calloc(1, sizeof *j);
+    if (!j) return;
+    j->id = id; j->w = x->w; j->h = x->h; j->off = (uint64_t)off;
+    memcpy(j->cpu, r0, sizeof r0); memcpy(j->cpu + 64, r1, sizeof r1);
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 512, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkResult r = vk.vkCreateBuffer(V.dev, &bi, NULL, &j->buf);
+    if (!r) {
+        VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, j->buf, &mr);
+        uint32_t ty = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = ty};
+        r = ty == UINT32_MAX ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vk.vkAllocateMemory(V.dev, &ai, NULL, &j->mem);
+        if (!r) r = vk.vkBindBufferMemory(V.dev, j->buf, j->mem, 0);
+        if (!r) r = vk.vkMapMemory(V.dev, j->mem, 0, 512, 0, &j->ptr);
+    }
+    if (r || !j->ptr) {
+        if (j->buf) vk.vkDestroyBuffer(V.dev, j->buf, NULL);
+        if (j->mem) vk.vkFreeMemory(V.dev, j->mem, NULL);
+        free(j); return;
+    }
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    VkBufferImageCopy rg[2] = {
+        {0, 64, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {64, 1, 1}},
+        {256, 64, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 1, 0}, {64, 1, 1}},
+    };
+    vk.vkCmdCopyImageToBuffer(cb, x->img, VK_IMAGE_LAYOUT_GENERAL, j->buf, 2, rg);
+    vka_after(vka_fence_last() + 1, tbuf_verify_done, j);
+}
 static void tbuf_emit_b2i_locked(VkCommandBuffer cb, int id, VkBuffer buf, VkDeviceSize off, uint64_t bytes, const timg *x, const tb_t *t, int is2d) {   // (g_mu held)
     VkBuffer src_buf = buf;
     VkDeviceSize src_off = off;
@@ -818,6 +875,7 @@ static void tbuf_emit_b2i_locked(VkCommandBuffer cb, int id, VkBuffer buf, VkDev
         if (rem) rg[nr++] = (VkBufferImageCopy){src_off + (VkDeviceSize)full * ROW * t->f.bpb, rem, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)full, 0}, {rem, 1, 1}};
     } else rg[nr++] = (VkBufferImageCopy){src_off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {x->w, 1, 1}};
     vk.vkCmdCopyBufferToImage(cb, src_buf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
+    tbuf_verify_record_locked(cb, id, off, x, t, is2d);
 }
 void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
     tb_t t; int is2d;
