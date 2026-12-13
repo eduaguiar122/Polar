@@ -741,6 +741,78 @@ int vka_tbuf_pending(int id, uint8_t dim) {
     tpm_store_ex(pm, id, dim, mode, ver, fr, wgen, 1, pend_hash, pend_head, pend_valid, pend_skip);   // memoize pending-1: make_images' real run re-checks immediately (same draw, no refresh in between) and hits this without re-hashing; any refresh bumps g_tref_gen, any write bumps wgen
     return 1;
 }
+// Reusable 64-byte-aligned device-local staging buffer for unaligned vkCmdCopyBufferToImage buffer-texture copies
+// (DM_VK_TBUF_ALIGN64, default 1): UE4's FGlobalDynamicReadBuffer sub-allocates ~1 MiB Niagara buffers at 8/16/32-byte
+// offsets inside a slab, which Turnip Adreno 650 corrupts on 16384-wide 2D copies. Staging through a 1D vkCmdCopyBuffer
+// (offset 0, 100% aligned) fixes the blit with one bounded <= 4 MiB allocation (safe on 8 GB RAM).
+typedef struct { VkBuffer buf; VkDeviceMemory mem; } tbuf_align_retire;
+static void destroy_align_buf(void *a) {
+    tbuf_align_retire *r = a;
+    if (r->buf) vk.vkDestroyBuffer(V.dev, r->buf, NULL);
+    if (r->mem) vk.vkFreeMemory(V.dev, r->mem, NULL);
+    free(r);
+}
+static VkBuffer g_align_buf;
+static VkDeviceMemory g_align_mem;
+static uint64_t g_align_cap;
+static VkBuffer tbuf_align_ensure_locked(uint64_t need) {   // (g_mu held)
+    if (need <= g_align_cap && g_align_buf) return g_align_buf;
+    if (need > VKA_TBUF_B2I_ALIGN_MAX) return VK_NULL_HANDLE;
+    uint64_t sz = g_align_cap ? g_align_cap : (1u << 20);
+    while (sz < need) sz <<= 1;
+    if (sz > VKA_TBUF_B2I_ALIGN_MAX) sz = VKA_TBUF_B2I_ALIGN_MAX;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = sz,
+                             .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkBuffer nb = VK_NULL_HANDLE; VkDeviceMemory nm = VK_NULL_HANDLE;
+    VkResult r = vk.vkCreateBuffer(V.dev, &bi, NULL, &nb);
+    if (!r) {
+        VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, nb, &mr);
+        uint32_t ty = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        if (ty == UINT32_MAX) ty = vka_mem_type(mr.memoryTypeBits, 0, 0);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = ty};
+        r = ty == UINT32_MAX ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vk.vkAllocateMemory(V.dev, &ai, NULL, &nm);
+        if (!r) r = vk.vkBindBufferMemory(V.dev, nb, nm, 0);
+    }
+    if (r) {
+        if (nb) vk.vkDestroyBuffer(V.dev, nb, NULL);
+        if (nm) vk.vkFreeMemory(V.dev, nm, NULL);
+        return VK_NULL_HANDLE;
+    }
+    if (g_align_buf || g_align_mem) {
+        tbuf_align_retire *old = malloc(sizeof *old);
+        if (old) { *old = (tbuf_align_retire){g_align_buf, g_align_mem}; vka_after(vka_fence_last() + 1, destroy_align_buf, old); }
+        else { if (g_align_buf) vk.vkDestroyBuffer(V.dev, g_align_buf, NULL); if (g_align_mem) vk.vkFreeMemory(V.dev, g_align_mem, NULL); }
+    }
+    g_align_buf = nb; g_align_mem = nm; g_align_cap = sz;
+    return g_align_buf;
+}
+static void tbuf_emit_b2i_locked(VkCommandBuffer cb, int id, VkBuffer buf, VkDeviceSize off, uint64_t bytes, const timg *x, const tb_t *t, int is2d) {   // (g_mu held)
+    VkBuffer src_buf = buf;
+    VkDeviceSize src_off = off;
+    if (VKA_ENV("DM_VK_TBUF_ALIGN64", 1) && vka_tbuf_b2i_align(bytes, (uint64_t)off, (uint64_t)V.props.limits.optimalBufferCopyOffsetAlignment)) {
+        VkBuffer ab = tbuf_align_ensure_locked(bytes);
+        if (ab) {
+            VkMemoryBarrier pre = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+            vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, NULL, 0, NULL);
+            VkBufferCopy bc = {off, 0, bytes};
+            vk.vkCmdCopyBuffer(cb, buf, ab, 1, &bc);
+            VkMemoryBarrier mid = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+            vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mid, 0, NULL, 0, NULL);
+            src_buf = ab; src_off = 0;
+            static int anoted;
+            if (!anoted++) VLOG("buffer textures: unaligned 2D/1D copy staged to 64-byte aligned buffer (first: texture ID %d, off %#llx, %llu bytes; DM_VK_TBUF_ALIGN64=0 off)",
+                                id, (unsigned long long)off, (unsigned long long)bytes);
+        }
+    }
+    VkBufferImageCopy rg[2]; uint32_t nr = 0;
+    if (is2d) {
+        uint32_t full = t->elems / ROW, rem = t->elems % ROW;
+        if (full) rg[nr++] = (VkBufferImageCopy){src_off, ROW, full, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {ROW, full, 1}};
+        if (rem) rg[nr++] = (VkBufferImageCopy){src_off + (VkDeviceSize)full * ROW * t->f.bpb, rem, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)full, 0}, {rem, 1, 1}};
+    } else rg[nr++] = (VkBufferImageCopy){src_off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {x->w, 1, 1}};
+    vk.vkCmdCopyBufferToImage(cb, src_buf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
+}
 void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
     tb_t t; int is2d;
     if (!cb || !tb_of(id, &t)) return;
@@ -780,13 +852,7 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
             vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
             x->laid = 1;
         }
-        VkBufferImageCopy rg[2]; uint32_t nr = 0;
-        if (is2d) {
-            uint32_t full = t.elems / ROW, rem = t.elems % ROW;
-            if (full) rg[nr++] = (VkBufferImageCopy){off, ROW, full, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {ROW, full, 1}};
-            if (rem) rg[nr++] = (VkBufferImageCopy){off + (VkDeviceSize)full * ROW * t.f.bpb, rem, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)full, 0}, {rem, 1, 1}};
-        } else rg[nr++] = (VkBufferImageCopy){off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {x->w, 1, 1}};
-        vk.vkCmdCopyBufferToImage(cb, buf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
+        tbuf_emit_b2i_locked(cb, id, buf, off, bytes, x, &t, is2d);
         vka_barrier(cb);   // the copy before the reads
         x->copied_frame = fr; x->dirty = 0; x->need_clear = 0; x->last = fr; x->hash = h; x->head_hash = hh; x->hash_ok = hok; g_tb_copied++; g_tref_gen++;   // any cached pending-1 memo is stale now
         static int noted; if (!noted++) VLOG("buffer textures: read as %s images, copied from guest memory on the GPU at their first use in a frame and after GPU writes (first: texture ID %d, %u elements, VkFormat %d)",
@@ -955,14 +1021,7 @@ void vka_tbuf_refresh_many(const int *ids, const uint8_t *dims, int n, VkCommand
             vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
             x->laid = 1;
         }
-        VkBufferImageCopy rg[2];
-        uint32_t nr = 0;
-        if (e->is2d) {
-            uint32_t full = e->t.elems / ROW, rem = e->t.elems % ROW;
-            if (full) rg[nr++] = (VkBufferImageCopy){e->off, ROW, full, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {ROW, full, 1}};
-            if (rem) rg[nr++] = (VkBufferImageCopy){e->off + (VkDeviceSize)full * ROW * e->t.f.bpb, rem, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)full, 0}, {rem, 1, 1}};
-        } else rg[nr++] = (VkBufferImageCopy){e->off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {x->w, 1, 1}};
-        vk.vkCmdCopyBufferToImage(cb, e->buf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
+        tbuf_emit_b2i_locked(cb, e->id, e->buf, e->off, e->bytes, x, &e->t, e->is2d);
         if (x->dirty && vka_done() < x->dirty_fence) { e->hok = 0; e->h = 0; e->hh = 0; }   // same in-flight guard as vka_tbuf_refresh: never store a hash that does not describe the image
         x->copied_frame = fr; x->dirty = 0; x->need_clear = 0; x->last = fr; x->hash = e->h; x->head_hash = e->hh; x->hash_ok = e->hok;
         g_tb_copied++; g_tref_gen++;

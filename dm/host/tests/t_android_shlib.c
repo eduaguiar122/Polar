@@ -541,6 +541,12 @@ static void test_tbuf_align(void) {
     CHECK(!vka_tbuf_copy(0, 512, 0x34c, 1), "an alignment of 1 needs no copy");
     CHECK(!vka_tbuf_copy(0, (1u << 20) + 1, 0x34c, 64), "a buffer past the snapshot limit is not copied");
     CHECK(!vka_tbuf_copy(0, 0, 0x34c, 64), "an empty buffer is not copied");
+    CHECK(vka_tbuf_b2i_align(1048192, 0x1e0, 64), "Niagara 1 MiB slab at +0x1e0 (mod 64 == 32) is staged");
+    CHECK(vka_tbuf_b2i_align(1045080, 0xda8, 64), "Niagara slab at +0xda8 (mod 64 == 40) is staged");
+    CHECK(vka_tbuf_b2i_align(1044528, 0xfd0, 1), "minimum 64-byte alignment applies even when opt_al=1");
+    CHECK(!vka_tbuf_b2i_align(1048192, 0x180, 64), "64-byte aligned offset copies directly");
+    CHECK(!vka_tbuf_b2i_align(VKA_TBUF_B2I_ALIGN_MAX + 4, 0x1e0, 64), "oversized buffer past 4 MiB cap is not staged");
+    CHECK(!vka_tbuf_b2i_align(0, 0x1e0, 64), "empty buffer is not staged");
 }
 
 int main(void) {
