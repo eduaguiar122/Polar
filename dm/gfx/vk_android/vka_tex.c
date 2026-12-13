@@ -3982,11 +3982,36 @@ static int treg_dead(int id, const treg_ent *e) {
     if (dead) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("texture ID %d (serial %llu, storage %p): its pool %p was finalized after the registration: null view", id, (unsigned long long)e->t.serial, (void *)e->t.mem, (const void *)e->t.pool); }
     return dead;
 }
-static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDescriptorImageInfo *ii, VkBufferView *bv, uint64_t *serial, VkImageView *sview, VkBufferView *tbv2, int *has2) {   // caller holds g_tmu; it is let go while the image is made. serial: the image's (0: the null view). sview/tbv2/has2: the second, storage slot of a texture registered as a texture but shader-writable (binding 2 image / binding 3 texel); the view may be the null view (added by the caller when the slot changes)
+// A binding-3 slot's guest span, remembered so a dispatch writing through it dirties only its sampled copies (vka_tbuf_pool_track)
+static void pool_texel_track(int id) {
+    uint64_t addr; uint32_t elems; int fmt;
+    if (!vka_tex_id_buffer(id, &addr, &elems, &fmt) || !elems) return;
+    vka_fmt f; if (!vka_fmt_of(fmt, &f) || !f.bpb) return;
+    vka_tbuf_pool_track(id, addr, (uint64_t)elems * f.bpb);
+}
+// DM_VK_POOL_TEXEL_RETYPE diagnostics: the first few pool texel slots installed (distinct id/format/view), and loudly any
+// float-class buffer entering binding 3 without an R32 uint view (its float shader variables keep converting numerically)
+static void pool_texel_log(int id, uint8_t dim, VkFormat orig_vk, VkFormat view_vk) {
+    int cls = vka_tex_id_class_rec(id);
+    if (cls == 0 && view_vk != VK_FORMAT_R32_UINT && view_vk != VK_FORMAT_R32G32_UINT && view_vk != VK_FORMAT_R32G32B32A32_UINT) {
+        static _Atomic int n;
+        if (atomic_fetch_add(&n, 1) < 8) { uint64_t a; uint32_t el; int nf = 0; vka_tex_id_buffer(id, &a, &el, &nf);
+            VRED("pool texel slot: id=%d nvn=0x%x vk=%d->%d dim=0x%x: a float-class buffer without an R32 uint view (DM_VK_POOL_TEXEL_RETYPE)", id, nf, (int)orig_vk, (int)view_vk, dim); }
+    }
+    static uint64_t seen[16]; static int nseen;
+    uint64_t h = ((uint64_t)(uint32_t)id << 32) ^ ((uint64_t)(uint32_t)orig_vk << 16) ^ (uint32_t)view_vk;
+    for (int i = 0; i < nseen; i++) if (seen[i] == h) return;
+    if (nseen >= 16) return;
+    seen[nseen++] = h;
+    uint64_t a; uint32_t el; int nf = 0; vka_tex_id_buffer(id, &a, &el, &nf);
+    VLOG("pool texel slot: id=%d nvn=0x%x vk=%d->%d dim=0x%x", id, nf, (int)orig_vk, (int)view_vk, dim);
+}
+static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDescriptorImageInfo *ii, VkBufferView *bv, uint64_t *serial, VkImageView *sview, VkBufferView *tbv2, int *has2, uint64_t *tbser2) {   // caller holds g_tmu; it is let go while the image is made. serial: the image's (0: the null view). sview/tbv2/has2: the second, storage slot of a texture registered as a texture but shader-writable (binding 2 image / binding 3 texel); the view may be the null view (added by the caller when the slot changes). tbser2: that texel view's own serial (0: none)
     treg_ent *e = treg_ptr(id);   // write_tex is only called for ids < g_ntex_slots (vka_tex_prepare), so this is in range
     if (!e || !e->t.serial) return;
     if (sview) *sview = VK_NULL_HANDLE;
     if (tbv2) *tbv2 = VK_NULL_HANDLE;
+    if (tbser2) *tbser2 = 0;
     if (has2) *has2 = 0;
     if (e->img && VKA_ENV("DM_VK_IMG_UPGRADE", 1)) e->t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;   // an image registration is image intent (nvn_mtl.m image_prepare), with or without the texture's IMAGE flag
     // A buffer texture in the sampled pool slot: no image is ever made of it (img_create_ refuses; vka_tbuf.c binds them), so its slot stayed the null view however
@@ -4035,6 +4060,7 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     uint64_t tb_serial = 0;   // (the tbuf copy's unique serial, for the slot record below)
     int dstb = e->img ? DMSH_VK_POOL_IMG_BINDING : DMSH_VK_POOL_TEX_BINDING;
     VkBufferView tbv = VK_NULL_HANDLE;
+    uint64_t tb_ser = 0;   // (the primary binding-3 texel view's serial, for its slot record below)
     if (!view && isbuf && want_tbuf) {   // (g_tmu is not held here, as at view_of: the tbuf calls take the locks themselves; without demand the view stays NULL and the slot gets the null view below, 0 bytes and 0 copies)
         int cls = vka_tex_id_class_rec(id);
         uint8_t dim = 1 | (cls == 2 ? DMSH_VK_DIM_SINT : cls == 1 ? DMSH_VK_DIM_UINT : 0);   // the sampled pool slot's shape: 2D rows in the registration's numeric class
@@ -4043,9 +4069,11 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
         tb_view = view != VK_NULL_HANDLE;
     } else if (!view && e->img && buf_tgt) {   // a buffer texture in the image pool slot: pooled buffer atomics (KIND_IMG_POOL) read it as a texel buffer (binding 3), its view over guest memory
         int cls = vka_tex_id_class_rec(id);
-        uint8_t dim = 5 | (cls == 2 ? DMSH_VK_DIM_SINT : cls == 1 ? DMSH_VK_DIM_UINT : 0);
-        tbv = vka_tbuf_view(id, 1, dim);
-        if (tbv) { tb_view = 1; dstb = DMSH_VK_POOL_TEXEL_BINDING; }
+        int pool_uint = VKA_ENV("DM_VK_POOL_TEXEL_RETYPE", 1) != 0;   // (the pool slot holds a uint view for R32-family buffers: patched float variables bit-cast at their reads/writes, vka_spv_pool_texel_uint)
+        uint8_t dim = pool_uint ? (uint8_t)(5 | DMSH_VK_DIM_UINT) : (uint8_t)(5 | (cls == 2 ? DMSH_VK_DIM_SINT : cls == 1 ? DMSH_VK_DIM_UINT : 0));
+        VkFormat ovk = VK_FORMAT_UNDEFINED, vvk = VK_FORMAT_UNDEFINED;
+        tbv = vka_tbuf_view_ex(id, 1, dim, &tb_ser, &ovk, &vvk);
+        if (tbv) { tb_view = 1; dstb = DMSH_VK_POOL_TEXEL_BINDING; pool_texel_track(id); if (pool_uint) pool_texel_log(id, dim, ovk, vvk); }
     }
     if (!e->img && isimg && !buf_tgt) {   // the storage slot alongside the sampled one: a valid storage view (identity swizzle, the image's own format: view_of with storage), or the null view (clears the slot on eviction / for a format with no storage use)
         if (has2) *has2 = 1;
@@ -4054,10 +4082,16 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     } else if (!e->img && isimg && buf_tgt) {   // a buffer texture's texel slot (binding 3) alongside its sampled copy slot: pooled writes name it by ID
         int cls = vka_tex_id_class_rec(id);
         if (has2) *has2 = 1;
-        if (tbv2) *tbv2 = vka_tbuf_view(id, 1, 5 | (cls == 2 ? DMSH_VK_DIM_SINT : cls == 1 ? DMSH_VK_DIM_UINT : 0));
+        if (tbv2) {
+            int pool_uint = VKA_ENV("DM_VK_POOL_TEXEL_RETYPE", 1) != 0;
+            uint8_t dim = pool_uint ? (uint8_t)(5 | DMSH_VK_DIM_UINT) : (uint8_t)(5 | (cls == 2 ? DMSH_VK_DIM_SINT : cls == 1 ? DMSH_VK_DIM_UINT : 0));
+            VkFormat ovk = VK_FORMAT_UNDEFINED, vvk = VK_FORMAT_UNDEFINED;
+            *tbv2 = vka_tbuf_view_ex(id, 1, dim, tbser2, &ovk, &vvk);
+            if (*tbv2) { pool_texel_track(id); if (pool_uint) pool_texel_log(id, dim, ovk, vvk); }
+        }
     }
     if (!view && !tbv) view = g_null_view;
-    *serial = view != g_null_view ? (im ? im->serial : tb_serial) : 0;
+    *serial = tbv ? tb_ser : (view != g_null_view ? (im ? im->serial : tb_serial) : 0);   // (a primary binding-3 view's own serial: a reused handle still rewrites its slot)
     pthread_mutex_lock(&g_tmu);
     if (g_pfb_st && !e->img) {   // (whether the slot holds the null view: a pool read of it asks for its image, pfb_hit)
         if (view == g_null_view) g_pfb_st[id] |= PFB_NULL; else g_pfb_st[id] &= (uint8_t)~PFB_NULL;
@@ -5196,7 +5230,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         int tbuf_img = te && te->img && (te->has_v && te->v.set_target ? te->v.target : te->t.d.target) == NVN_TEXTURE_TARGET_BUFFER;
         if (!te || id >= (int)(tbuf_img ? g_ntexel_slots : te->img ? g_nimg_slots : g_ntex_slots)) continue;   // pool #2/#3 IDs (>= 1M) have no slot in the single 1M-entry bindless set: they're bound by direct draws (id_view), which makes them lazily, never through g_set
         VkImageView sv2 = VK_NULL_HANDLE; VkBufferView tb2 = VK_NULL_HANDLE; int has2 = 0;
-        uint64_t ser = 0; write_tex(id, cb, &w[nw], &ii[nw], &bv[nw], &ser, &sv2, &tb2, &has2);
+        uint64_t ser = 0, tbser2 = 0; write_tex(id, cb, &w[nw], &ii[nw], &bv[nw], &ser, &sv2, &tb2, &has2, &tbser2);
         int dstb0 = (int)w[nw].dstBinding;
         void *hv = w[nw].pTexelBufferView ? (void *)(uintptr_t)*w[nw].pTexelBufferView : (void *)(uintptr_t)w[nw].pImageInfo->imageView;
         if (hv) {
@@ -5213,16 +5247,30 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         } else if (has2 && tb2 && id < (int)g_ntexel_slots) {   // its texel-buffer slot (binding 3) alongside the sampled copy slot
             bv[nw] = tb2;
             w[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = DMSH_VK_POOL_TEXEL_BINDING, .dstArrayElement = (uint32_t)id, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, .pTexelBufferView = &bv[nw]};
-            if (slot_put_locked(DMSH_VK_POOL_TEXEL_BINDING, id, (VkImageView)(uintptr_t)tb2, ser, 2)) nw++;
+            if (slot_put_locked(DMSH_VK_POOL_TEXEL_BINDING, id, (VkImageView)(uintptr_t)tb2, tbser2, 2)) nw++;
             if (nw >= BATCH) { vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; }
         }
-        if (!has2 && dstb0 != DMSH_VK_POOL_IMG_BINDING && id < (int)g_nimg_slots) {   // the ID lost its storage use (re-registered sampled-only): clear a binding 2 it no longer owns (zero cost when it never held one; binding 3 has no null clear — texel views are remade by vka_tbuf_view when their segment goes, as for e->img buffers today)
+        if (!has2 && dstb0 != DMSH_VK_POOL_IMG_BINDING && id < (int)g_nimg_slots) {   // the ID lost its storage use (re-registered sampled-only): clear a binding 2 it no longer owns (zero cost when it never held one)
             const void *held = slot_held_locked(DMSH_VK_POOL_IMG_BINDING, id);
             if (held && held != (const void *)g_null_view) {
                 ii[nw] = (VkDescriptorImageInfo){VK_NULL_HANDLE, g_null_view, VK_IMAGE_LAYOUT_GENERAL};
                 w[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = DMSH_VK_POOL_IMG_BINDING, .dstArrayElement = (uint32_t)id, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &ii[nw]};
                 if (slot_put_locked(DMSH_VK_POOL_IMG_BINDING, id, g_null_view, 0, 2)) nw++;
                 if (nw >= BATCH) { vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; }
+            }
+        }
+        {   // the ID holds no binding-3 texel use this submission (not its primary slot above, and no live secondary view): clear a binding 3 it no longer owns to the shared dummy view
+            int has2_tbuf = (has2 && tb2) || dstb0 == DMSH_VK_POOL_TEXEL_BINDING;
+            const void *held3 = (!has2_tbuf && id < (int)g_ntexel_slots) ? slot_held_locked(DMSH_VK_POOL_TEXEL_BINDING, id) : NULL;
+            if (held3) {
+                VkBufferView ntbv = vka_tbuf_null_view();
+                if (ntbv && held3 != (const void *)(uintptr_t)ntbv) {
+                    vka_tbuf_pool_untrack(id);
+                    bv[nw] = ntbv;
+                    w[nw] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_set, .dstBinding = DMSH_VK_POOL_TEXEL_BINDING, .dstArrayElement = (uint32_t)id, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, .pTexelBufferView = &bv[nw]};
+                    if (slot_put_locked(DMSH_VK_POOL_TEXEL_BINDING, id, (VkImageView)(uintptr_t)ntbv, 0, 2)) nw++;
+                    if (nw >= BATCH) { vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL); nw = 0; }
+                }
             }
         }
     }

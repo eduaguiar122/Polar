@@ -558,6 +558,18 @@ static void bary_fallback(uint64_t key, uint32_t **w, size_t *nb) {
     static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("shader %016llx: BaryCoordKHR loads lowered to centroid weights (no VK_KHR_fragment_shader_barycentric on this device)", (unsigned long long)key);
     free(*w); *w = o; *nb = on * sizeof **w;
 }
+// Set 1 binding 3 float/sint pool texel arrays as uint, each read and written texel bit-cast (vka_spv_pool_texel_uint): the pool
+// slot then holds a uint view of the same memory (vka_tex.c), so the bits move as on the Switch instead of converting (Persona 3
+// Reload's 72a35b869b603355, whose float reads/writes of integer pool buffers scrambled them). DM_VK_POOL_TEXEL_RETYPE (restart;
+// default 1): 0 = modules as built and pool views by registration class, as before
+static void pool_texel_retype(uint64_t key, uint32_t **w, size_t *nb) {
+    if (!VKA_ENV("DM_VK_POOL_TEXEL_RETYPE", 1)) return;
+    size_t on = 0; char e[256] = "";
+    uint32_t *o = vka_spv_pool_texel_uint(*w, *nb / sizeof **w, &on, e, sizeof e);
+    if (!o) { if (e[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("shader %016llx: pool texel buffers not retyped to uint: %s", (unsigned long long)key, e); } return; }
+    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("shader %016llx: pool texel buffer(s) retyped to uint (DM_VK_POOL_TEXEL_RETYPE)", (unsigned long long)key);
+    free(*w); *w = o; *nb = on * sizeof **w;
+}
 // The library's words for a module, made ready for this device: subgroups of one lane where the stage has none (single_lane), a geometry shader's empty runs filled (gs_fill)
 static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
     if (e->stage == DMSH_VK_STAGE_FS) {
@@ -580,6 +592,7 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
     safe_fdiv(key, w, nb);
     safe_fminmax(key, w, nb);
     sanitize_outputs(key, e->stage, w, nb);
+    pool_texel_retype(key, w, nb);   // (after sanitize_outputs, so its float OpImageWrite operands are still float when it runs)
     remap_high_locations(key, w, nb);
     bary_fallback(key, w, nb);
 }
@@ -1070,6 +1083,7 @@ int vka_shader_fout_retyped(vka_shader *s, uint32_t umask, uint32_t smask) {
 // Classify a shader's binding records once for draw-path fast paths (walk_all memo and tabpool premake).
 static void shader_classify_binds(vka_shader *s) {
     s->has_ubo_ind = 0;
+    s->has_pool_tbuf_rw = 0;
     s->tp_ubo_mask = 0;
     if (!s->e || !s->b) return;
     for (unsigned i = 0; i < s->e->bind_count; i++) {
@@ -1080,6 +1094,8 @@ static void shader_classify_binds(vka_shader *s) {
             s->has_ubo_ind = 1;
         if ((b->flags & VKA_BF_TABPOOL) && b->reserved >= 1 && b->reserved <= 16)
             s->tp_ubo_mask |= (uint16_t)(1u << (b->reserved - 1));
+        if (b->kind == DMSH_VK_KIND_IMG_POOL && b->desc == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER && (b->flags & DMSH_VK_BF_RW))
+            s->has_pool_tbuf_rw = 1;
     }
 }
 // A new shader of key from L (not in the table yet)
@@ -1149,7 +1165,7 @@ vka_shader *vka_shader_mono_peer(vka_shader *s) {
     n->c1 = s->c1; n->c1_len = s->c1_len;
     n->tf_fx = s->tf_fx; memcpy(n->tf_stride, s->tf_stride, sizeof n->tf_stride);
     n->gs_fx = s->gs_fx; memcpy(n->fcomp, s->fcomp, sizeof n->fcomp);
-    n->memu = s->memu; n->has_ubo_ind = s->has_ubo_ind; n->tp_ubo_mask = s->tp_ubo_mask; n->chash = s->chash;
+    n->memu = s->memu; n->has_ubo_ind = s->has_ubo_ind; n->has_pool_tbuf_rw = s->has_pool_tbuf_rw; n->tp_ubo_mask = s->tp_ubo_mask; n->chash = s->chash;
     n->is_mono = 1;
     const char *why = NULL; char err[256] = "";
     int prev = g_no_remap;

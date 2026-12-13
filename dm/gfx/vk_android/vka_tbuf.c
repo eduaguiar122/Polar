@@ -28,18 +28,27 @@ static _Atomic uint64_t g_twrote_gen;
 static _Atomic uint32_t g_tv_retire_gen;
 static _Atomic uint8_t g_fmt_ok[256];   // bit 0: cached, bit 1: uniform texel supported, bit 2: storage texel supported
 enum { NTCOPY = 64 };
-typedef struct { uint64_t addr, range, wgen; VkFormat fmt; VkBufferView cv; } tcopy_ent;
+typedef struct { uint64_t addr, range, wgen; VkFormat fmt; VkBufferView cv; uint64_t serial; } tcopy_ent;
+static _Atomic uint64_t g_tview_serial;   // next texel buffer view serial (fetch_add + 1: never 0; a slot record's serial, so a reused handle still rewrites its slot)
 static tcopy_ent g_tcopy[NTCOPY];
 static _Atomic int g_ntcopy;
 static uint64_t g_tc_lo, g_tc_hi;
-typedef struct { uint32_t id, ver, sgen, rgen; int mode; uint8_t cls; VkBufferView v; } tbm_ent;
+typedef struct { uint32_t id, ver, sgen, rgen; int mode; uint8_t cls; VkBufferView v; uint64_t serial; } tbm_ent;
 static tbm_ent g_tbm[256];
 typedef struct { int id, mode; uint8_t dim; uint32_t ver; uint64_t fr, wgen; } tpm_ent;
 static tpm_ent g_tpm[256];
 static int g_tbuf_mode = 1;
 
 static VkFormat tbuf_view_fmt(VkFormat fmt, uint8_t dim) {
-    if (dim & (DMSH_VK_DIM_UINT | DMSH_VK_DIM_SINT)) return fmt;
+    if (dim & DMSH_VK_DIM_SINT) return fmt;
+    if (dim & DMSH_VK_DIM_UINT) {   // a uint slot (pool texel retype, atomic vars): R32-family floats/sints take their uint twin, the same memory bits
+        switch (fmt) {
+        case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_R32_SINT: return VK_FORMAT_R32_UINT;
+        case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_SINT: return VK_FORMAT_R32G32_UINT;
+        case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_SINT: return VK_FORMAT_R32G32B32A32_UINT;
+        default: return fmt;
+        }
+    }
     switch (fmt) {
     case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: return VK_FORMAT_R32_SFLOAT;
     case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: return VK_FORMAT_R32G32_SFLOAT;
@@ -93,7 +102,7 @@ static int not_placed(const tb_t *t, const char *as) {
 }
 
 // ---------- Texel buffer views ----------
-typedef struct { VkBuffer buf; VkDeviceSize off, range; VkFormat fmt; VkBufferView v; uint64_t last; } tview;
+typedef struct { VkBuffer buf; VkDeviceSize off, range; VkFormat fmt; VkBufferView v; uint64_t last, serial; } tview;
 static tview g_v[NVIEW]; static int g_nv; static uint32_t g_vgen;
 static int16_t g_vhead[NVIEW], g_vnext[NVIEW];   // 1-based slot indices (0 = empty)
 static uint32_t view_h(VkBuffer buf, VkDeviceSize off, VkDeviceSize range, VkFormat fmt) {
@@ -112,7 +121,10 @@ static void destroy_view(void *a) { vk.vkDestroyBufferView(V.dev, (VkBufferView)
 static void retire_view(VkBufferView v) { if (v) vka_after(vka_fence_last(), destroy_view, (void *)v); }
 // DM_VK_TBUF (live; A/B): 1 (default) binds buffer textures as above, 2 leaves the storage texel buffers unbound (shaders read buffer textures but write none), 0 binds none (as before)
 static int tbuf_mode(void) { return g_tbuf_mode; }
-VkBufferView vka_tbuf_view(int id, int writes, uint8_t dim) {
+VkBufferView vka_tbuf_view_ex(int id, int writes, uint8_t dim, uint64_t *out_serial, VkFormat *out_orig_fmt, VkFormat *out_view_fmt) {
+    if (out_serial) *out_serial = 0;
+    if (out_orig_fmt) *out_orig_fmt = VK_FORMAT_UNDEFINED;
+    if (out_view_fmt) *out_view_fmt = VK_FORMAT_UNDEFINED;
     int mode = tbuf_mode(); if (!mode || (writes && mode == 2)) return VK_NULL_HANDLE;
     uint32_t ver = 0, sgen = 0, rgen = 0; uint8_t cls = tbuf_dim_cls(dim);
     tbm_ent *bm = NULL;
@@ -122,6 +134,7 @@ VkBufferView vka_tbuf_view(int id, int writes, uint8_t dim) {
         rgen = atomic_load_explicit(&g_tv_retire_gen, memory_order_acquire);
         bm = &g_tbm[(uint32_t)id & 255u];
         if (bm->id == (uint32_t)id && bm->ver == ver && bm->sgen == sgen && bm->rgen == rgen && bm->mode == mode && bm->cls == cls && bm->v) {
+            if (out_serial) *out_serial = bm->serial;
             return bm->v;
         }
     }
@@ -131,6 +144,8 @@ VkBufferView vka_tbuf_view(int id, int writes, uint8_t dim) {
     VkDeviceSize range = (VkDeviceSize)n * t.f.bpb, off = 0; VkBuffer buf = VK_NULL_HANDLE;
     if (vka_addr_run(t.addr, range, &buf, &off) < range) { not_placed(&t, "texel buffer"); return VK_NULL_HANDLE; }
     VkFormat fmt = tbuf_view_fmt(t.f.vk, dim);   // (an sRGB format's raw twin: a texel buffer has no sRGB decode; integer buffers in float slots take their float twin)
+    if (out_orig_fmt) *out_orig_fmt = t.f.vk;
+    if (out_view_fmt) *out_view_fmt = fmt;
     if (!tbuf_fmt_ok(fmt, writes)) {
         static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8)
             VRED("buffer texture ID %d: VkFormat %d is not a %s texel buffer format on this device: not bound", id, fmt, writes ? "storage" : "uniform");
@@ -146,6 +161,7 @@ VkBufferView vka_tbuf_view(int id, int writes, uint8_t dim) {
             int nt = atomic_load_explicit(&g_ntcopy, memory_order_acquire);
             for (int i = 0; i < nt; i++) {
                 if (g_tcopy[i].range == range && g_tcopy[i].addr == t.addr && g_tcopy[i].fmt == fmt && g_tcopy[i].wgen == wgen && g_tcopy[i].cv) {
+                    if (out_serial) *out_serial = g_tcopy[i].serial;
                     return g_tcopy[i].cv;
                 }
             }
@@ -160,12 +176,14 @@ VkBufferView vka_tbuf_view(int id, int writes, uint8_t dim) {
                     int ntc = atomic_load_explicit(&g_ntcopy, memory_order_relaxed);
                     static int rr;
                     int slot = ntc < NTCOPY ? ntc : (rr++ & (NTCOPY - 1));
-                    g_tcopy[slot] = (tcopy_ent){t.addr, (uint64_t)range, atomic_load_explicit(&g_twrote_gen, memory_order_acquire), fmt, cv};
+                    uint64_t cser = atomic_fetch_add_explicit(&g_tview_serial, 1, memory_order_relaxed) + 1;
+                    g_tcopy[slot] = (tcopy_ent){t.addr, (uint64_t)range, atomic_load_explicit(&g_twrote_gen, memory_order_acquire), fmt, cv, cser};
                     if (ntc < NTCOPY) atomic_store_explicit(&g_ntcopy, ntc + 1, memory_order_release);
                     uint64_t hi = t.addr + (uint64_t)range;
                     if (!g_tc_hi || t.addr < g_tc_lo) g_tc_lo = t.addr;
                     if (hi > g_tc_hi) g_tc_hi = hi;
                     pthread_mutex_unlock(&g_mu);
+                    if (out_serial) *out_serial = cser;
                     return cv;
                 }
             }
@@ -186,10 +204,11 @@ VkBufferView vka_tbuf_view(int id, int writes, uint8_t dim) {
     for (int i = g_vhead[view_h(buf, off, range, fmt)]; i; i = g_vnext[i - 1]) {
         tview *tv = &g_v[i - 1];
         if (tv->buf == buf && tv->off == off && tv->range == range && tv->fmt == fmt) {
-            tv->last = now; VkBufferView v = tv->v;
+            tv->last = now; VkBufferView v = tv->v; uint64_t vser = tv->serial;
             uint32_t rg = atomic_load_explicit(&g_tv_retire_gen, memory_order_acquire);
             pthread_mutex_unlock(&g_mu);
-            if (bm && v && gen == sgen) *bm = (tbm_ent){(uint32_t)id, ver, sgen, rg, mode, cls, v};
+            if (bm && v && gen == sgen) *bm = (tbm_ent){(uint32_t)id, ver, sgen, rg, mode, cls, v, vser};
+            if (out_serial) *out_serial = vser;
             return v;
         }
     }
@@ -202,12 +221,54 @@ VkBufferView vka_tbuf_view(int id, int writes, uint8_t dim) {
         view_unlink(slot); retire_view(g_v[slot].v);
         atomic_fetch_add_explicit(&g_tv_retire_gen, 1, memory_order_release);
     }
-    g_v[slot] = (tview){buf, off, range, fmt, v, now};
+    uint64_t vser = atomic_fetch_add_explicit(&g_tview_serial, 1, memory_order_relaxed) + 1;
+    g_v[slot] = (tview){buf, off, range, fmt, v, now, vser};
     view_link(slot);
     static int noted; if (!noted++) VLOG("buffer textures: bound as texel buffers over guest memory (first: texture ID %d, %u elements, VkFormat %d)", id, t.elems, fmt);
     uint32_t rg = atomic_load_explicit(&g_tv_retire_gen, memory_order_acquire);
     pthread_mutex_unlock(&g_mu);
-    if (bm && v && gen == sgen) *bm = (tbm_ent){(uint32_t)id, ver, sgen, rg, mode, cls, v};
+    if (bm && v && gen == sgen) *bm = (tbm_ent){(uint32_t)id, ver, sgen, rg, mode, cls, v, vser};
+    if (out_serial) *out_serial = vser;
+    return v;
+}
+VkBufferView vka_tbuf_view(int id, int writes, uint8_t dim) { return vka_tbuf_view_ex(id, writes, dim, NULL, NULL, NULL); }
+// A shared 16-byte R32_UINT texel buffer view over a scratch buffer that lives as long as the device: written into a pool
+// texel slot (binding 3) whose texture ID no longer has a texel use, so a pooled write names a harmless view (the pool set's
+// layout carries no null-descriptor flag, so VK_NULL_HANDLE is not writable there). Made once, never destroyed (like the other
+// statics); NULL if it could not be made, and the caller then leaves the slot as it is. Its own mutex: callers hold g_tmu, under
+// which g_mu is never taken here.
+static pthread_mutex_t g_null_mu = PTHREAD_MUTEX_INITIALIZER;
+static VkBufferView g_null_tbv; static VkBuffer g_null_tbuf; static VkDeviceMemory g_null_tbmem; static int g_null_tried;
+VkBufferView vka_tbuf_null_view(void) {
+    pthread_mutex_lock(&g_null_mu);
+    if (g_null_tried) { VkBufferView v = g_null_tbv; pthread_mutex_unlock(&g_null_mu); return v; }
+    g_null_tried = 1;
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 16, .usage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    VkResult r = vk.vkCreateBuffer(V.dev, &bi, NULL, &g_null_tbuf);
+    int hostvis = 0;
+    if (!r) {
+        VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, g_null_tbuf, &mr);
+        uint32_t ty = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        hostvis = ty != UINT32_MAX;
+        if (ty == UINT32_MAX) ty = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        if (ty == UINT32_MAX) ty = vka_mem_type(mr.memoryTypeBits, 0, 0);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = ty};
+        r = ty == UINT32_MAX ? VK_ERROR_OUT_OF_DEVICE_MEMORY : vk.vkAllocateMemory(V.dev, &ai, NULL, &g_null_tbmem);
+        if (!r) r = vk.vkBindBufferMemory(V.dev, g_null_tbuf, g_null_tbmem, 0);
+        if (!r && hostvis) { void *p = NULL; if (!vk.vkMapMemory(V.dev, g_null_tbmem, 0, 16, 0, &p) && p) { memset(p, 0, 16); vk.vkUnmapMemory(V.dev, g_null_tbmem); } }
+    }
+    if (!r) {
+        VkBufferViewCreateInfo vi = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = g_null_tbuf, .format = VK_FORMAT_R32_UINT, .offset = 0, .range = 16};
+        r = vk.vkCreateBufferView(V.dev, &vi, NULL, &g_null_tbv);
+    }
+    if (r) {
+        if (g_null_tbv) vk.vkDestroyBufferView(V.dev, g_null_tbv, NULL);
+        if (g_null_tbuf) vk.vkDestroyBuffer(V.dev, g_null_tbuf, NULL);
+        if (g_null_tbmem) vk.vkFreeMemory(V.dev, g_null_tbmem, NULL);
+        g_null_tbv = VK_NULL_HANDLE; g_null_tbuf = VK_NULL_HANDLE; g_null_tbmem = VK_NULL_HANDLE;
+    }
+    VkBufferView v = g_null_tbv;
+    pthread_mutex_unlock(&g_null_mu);
     return v;
 }
 
@@ -287,6 +348,39 @@ void vka_tbuf_wrote(uint64_t addr, uint64_t n) {
     }
     if (hit) atomic_fetch_add_explicit(&g_twrote_gen, 1, memory_order_release);
     pthread_mutex_unlock(&g_mu);
+}
+// Guest spans installed in Set 1 binding 3 (pool texel buffers, vka_tex.c write_tex), keyed by texture ID: a dispatch that
+// writes through them dirties only the sampled copies over these spans (vka_tbuf_wrote_pool, from vka_draw.c), not every
+// cached timg. Bounded table, ring-overwritten past 256 distinct IDs (then the overflow fallback dirties all, for
+// correctness). Entries are removed by vka_tbuf_pool_untrack when the slot is cleared (vka_tex_prepare), never by segment
+// generation: vka_seg_gen moves on unrelated pool frees, and these spans are long-lived. Own mutex, never nested with g_tmu
+// or g_mu (the strict g_tmu/g_mu non-nesting invariant).
+enum { NPOOLSPAN = 256 };
+typedef struct { int id; uint64_t addr, bytes; } poolspan;
+static pthread_mutex_t g_ps_mu = PTHREAD_MUTEX_INITIALIZER;
+static poolspan g_poolspans[NPOOLSPAN]; static int g_poolspans_n, g_poolspans_overflow, g_poolspans_rr;
+void vka_tbuf_pool_track(int id, uint64_t addr, uint64_t bytes) {
+    if (!id || !addr || !bytes) return;
+    pthread_mutex_lock(&g_ps_mu);
+    for (int i = 0; i < g_poolspans_n; i++) if (g_poolspans[i].id == id) { g_poolspans[i].addr = addr; g_poolspans[i].bytes = bytes; pthread_mutex_unlock(&g_ps_mu); return; }
+    if (g_poolspans_n < NPOOLSPAN) g_poolspans[g_poolspans_n++] = (poolspan){id, addr, bytes};
+    else { g_poolspans[g_poolspans_rr & (NPOOLSPAN - 1)] = (poolspan){id, addr, bytes}; g_poolspans_rr++; g_poolspans_overflow = 1; }
+    pthread_mutex_unlock(&g_ps_mu);
+}
+void vka_tbuf_pool_untrack(int id) {
+    if (!id) return;
+    pthread_mutex_lock(&g_ps_mu);
+    for (int i = 0; i < g_poolspans_n; i++) if (g_poolspans[i].id == id) { g_poolspans[i] = g_poolspans[--g_poolspans_n]; break; }
+    pthread_mutex_unlock(&g_ps_mu);
+}
+void vka_tbuf_wrote_pool(void) {
+    poolspan spans[NPOOLSPAN]; int n, ovf;
+    pthread_mutex_lock(&g_ps_mu);
+    n = g_poolspans_n; ovf = g_poolspans_overflow;
+    memcpy(spans, g_poolspans, (size_t)n * sizeof spans[0]);
+    pthread_mutex_unlock(&g_ps_mu);
+    for (int i = 0; i < n; i++) vka_tbuf_wrote(spans[i].addr, spans[i].bytes);
+    if (ovf) vka_tbuf_wrote(0, ~0ull);   // a tracked span was overwritten away: dirty everything, as before tracking existed
 }
 void vka_tbuf_vmap(uint64_t addr, uint64_t n, int unmap) {
     if (!n) return;

@@ -724,6 +724,250 @@ fail:
 #undef FAIL
 }
 
+// vka_spv_pool_texel_uint: the pool texel binding's float / sint storage texel arrays as uint, each read bit-cast back and each
+// texel written bit-cast (as vka_spv_img_retype does for set 0, here for the set 1 array variables a shader indexes by texture
+// ID: the host installs one uint view per ID for R32-family registrations (vka_tex.c), so a float variable's reads and writes
+// convert numerically on the driver instead of moving the register bits Maxwell moves). Taken: set 1 binding 3 variables whose
+// element (or direct) type is a float32 / sint32 storage image of Dim Buffer and Unknown or R32-family format (mapped to its
+// uint twin format; Unknown stays Unknown); a uint variable at the same binding (pool atomics) is left untouched. Any other use
+// of a retyped variable, its access chains or its loaded images (a texel pointer / atomic, a call argument, a copy of memory)
+// refuses the module. A zero-allocation pre-scan returns NULL with err empty when the module has no such variable.
+uint32_t *vka_spv_pool_texel_uint(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn) {
+    enum { PT_OpTypeInt = 21, PT_OpTypeFloat = 22, PT_OpTypeVector = 23, PT_OpTypeImage = 25, PT_OpTypeArray = 28,
+           PT_OpTypePointer = 32, PT_OpFunction = 54, PT_OpVariable = 59, PT_OpLoad = 61, PT_OpAccessChain = 65,
+           PT_OpInBoundsAccessChain = 66, PT_OpDecorate = 71, PT_OpCopyObject = 83, PT_OpImageRead = 98, PT_OpImageWrite = 99,
+           PT_OpImageQuerySizeLod = 103, PT_OpImageQuerySize = 104, PT_OpImageQueryLod = 105, PT_OpImageQueryLevels = 106,
+           PT_OpImageQuerySamples = 107, PT_OpBitcast = 124, PT_DecBinding = 33, PT_DecSet = 34, PT_SCUC = 0 };
+#define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    uint32_t *cls = NULL, *bind = NULL, *set = NULL, *ty = NULL, *rt = NULL, *ptee = NULL, *timg_of = NULL, *arr_elem = NULL, *arr_len = NULL;
+    vec_t o = {0};
+    if (err) err[0] = 0;
+    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    uint32_t bound = w[3];
+    // Zero-allocation pre-scan: any set 1 binding 3 variable whose (array element) image type is a float32 / sint32 storage texel?
+    {
+        uint32_t t_f32 = 0, t_s32 = 0, cand[32]; int ncand = 0, target = 0;
+        for (size_t i = 5; i < nw;) {
+            uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+            if (!len || i + len > nw) break;
+            if (op == PT_OpTypeFloat && len >= 3 && w[i + 2] == 32) t_f32 = w[i + 1];
+            else if (op == PT_OpTypeInt && len >= 4 && w[i + 2] == 32 && w[i + 3] == 1) t_s32 = w[i + 1];
+            else if (op == PT_OpDecorate && len >= 4 && w[i + 2] == PT_DecSet && w[i + 3] == 1 && ncand < 32) cand[ncand++] = w[i + 1];
+            i += len;
+        }
+        for (int c = 0; c < ncand && !target; c++) {
+            uint32_t var = cand[c], ptr = 0, pointee = 0, img = 0; int isb3 = 0;
+            for (size_t i = 5; i < nw && !isb3;) {
+                uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+                if (!len || i + len > nw) break;
+                if (op == PT_OpDecorate && len >= 4 && w[i + 1] == var && w[i + 2] == PT_DecBinding && w[i + 3] == 3) isb3 = 1;
+                i += len;
+            }
+            if (!isb3) continue;
+            for (size_t i = 5; i < nw && !ptr;) {
+                uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+                if (!len || i + len > nw) break;
+                if (op == PT_OpVariable && len >= 4 && w[i + 2] == var && w[i + 3] == PT_SCUC) ptr = w[i + 1];
+                i += len;
+            }
+            if (!ptr) continue;
+            for (size_t i = 5; i < nw && !pointee;) {
+                uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+                if (!len || i + len > nw) break;
+                if (op == PT_OpTypePointer && len >= 4 && w[i + 1] == ptr) pointee = w[i + 3];
+                i += len;
+            }
+            if (!pointee) continue;
+            for (size_t i = 5; i < nw && !img;) {
+                uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+                if (!len || i + len > nw) break;
+                if (op == PT_OpTypeArray && len >= 4 && w[i + 1] == pointee) img = w[i + 2];
+                else if (op == PT_OpTypeImage && len >= 9 && w[i + 1] == pointee) img = pointee;
+                i += len;
+            }
+            if (!img) continue;
+            for (size_t i = 5; i < nw && !target;) {
+                uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+                if (!len || i + len > nw) break;
+                if (op == PT_OpTypeImage && len >= 9 && w[i + 1] == img && w[i + 3] == 5 && w[i + 7] == 2 && ((t_f32 && w[i + 2] == t_f32) || (t_s32 && w[i + 2] == t_s32))) target = 1;
+                i += len;
+            }
+        }
+        if (!target) return NULL;   // err stays empty: nothing to do
+    }
+    if (!(cls = calloc(bound, 4)) || !(bind = calloc(bound, 4)) || !(set = calloc(bound, 4)) || !(ty = calloc(bound, 4)) || !(rt = calloc(bound, 4))
+        || !(ptee = calloc(bound, 4)) || !(timg_of = calloc(bound, 4)) || !(arr_elem = calloc(bound, 4)) || !(arr_len = calloc(bound, 4))) FAIL("out of memory");
+    for (uint32_t i = 0; i < bound; i++) bind[i] = set[i] = ~0u;
+    enum { PT_MAXIMG = 64, PT_MAXV = 64 };
+    struct { uint32_t f[7]; } img[PT_MAXIMG]; uint32_t img_id[PT_MAXIMG]; int nimg = 0;   // sampled type, dim, depth, arrayed, ms, sampled, format
+    uint32_t t_f32 = 0, t_s32 = 0, t_u32 = 0, t_ivec[5] = {0};
+    size_t first_fn = nw;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (op == PT_OpDecorate && len >= 4 && w[i + 1] < bound) { if (w[i + 2] == PT_DecBinding) bind[w[i + 1]] = w[i + 3]; else if (w[i + 2] == PT_DecSet) set[w[i + 1]] = w[i + 3]; }
+        else if (op == PT_OpTypeFloat && len >= 3 && w[i + 2] == 32 && w[i + 1] < bound) { t_f32 = w[i + 1]; ty[t_f32] = 1; }
+        else if (op == PT_OpTypeInt && len >= 4 && w[i + 2] == 32 && w[i + 1] < bound) { if (w[i + 3]) { t_s32 = w[i + 1]; ty[t_s32] = 1; } else t_u32 = w[i + 1]; }
+        else if (op == PT_OpTypeVector && len >= 4 && w[i + 3] >= 2 && w[i + 3] <= 4 && w[i + 1] < bound) {
+            if ((w[i + 2] == t_f32 && t_f32) || (w[i + 2] == t_s32 && t_s32)) ty[w[i + 1]] = w[i + 3];
+            if (w[i + 2] == t_u32 && t_u32) t_ivec[w[i + 3]] = w[i + 1];
+        }
+        else if (op == PT_OpTypeImage && len >= 9 && w[i + 1] < bound) {
+            if (nimg == PT_MAXIMG) FAIL("more than %d image types", PT_MAXIMG);
+            img_id[nimg] = w[i + 1]; memcpy(img[nimg].f, w + i + 2, 7 * 4); nimg++;
+        }
+        else if (op == PT_OpTypeArray && len >= 4 && w[i + 1] < bound) { arr_elem[w[i + 1]] = w[i + 2]; arr_len[w[i + 1]] = w[i + 3]; }
+        else if (op == PT_OpTypePointer && len >= 4 && w[i + 2] == PT_SCUC && w[i + 1] < bound) ptee[w[i + 1]] = w[i + 3];
+        else if (op == PT_OpFunction && first_fn == nw) first_fn = i;
+        if ((i >= first_fn || op == 43 || op == 44 || op == 46 || op == 31) && len >= 3 && w[i + 1] < bound && w[i + 2] < bound
+            && op != 62 && op != PT_OpImageWrite && op != PT_OpDecorate && op != 5 && op != PT_OpFunction) rt[w[i + 2]] = w[i + 1];
+        i += len;
+    }
+    if (!t_f32 && !t_s32) FAIL("no float32/sint32 type for a pool texel variable");
+    // The variables to retype: set 1 binding 3, storage texel of float32 / sint32 sampled type and Unknown or R32-family format.
+    // cls: 1 the variable, 2 an access chain into it, 4 a loaded (or copied) image of it. timg_of[id] (for cls 2/4): its twin image type.
+    uint32_t vid[PT_MAXV]; int vimg[PT_MAXV], varr[PT_MAXV]; uint32_t vlen[PT_MAXV], vfmt[PT_MAXV]; int nv = 0;
+    for (size_t i = 5; i < first_fn;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+        if (op == PT_OpVariable && len >= 4 && w[i + 3] == PT_SCUC && w[i + 2] < bound && w[i + 1] < bound) {
+            uint32_t id = w[i + 2];
+            if (set[id] == 1 && bind[id] == 3) {
+                uint32_t pt = ptee[w[i + 1]], imgty = 0, lenc = 0; int isarr = 0;
+                if (pt && pt < bound && arr_elem[pt]) { imgty = arr_elem[pt]; lenc = arr_len[pt]; isarr = 1; }
+                else imgty = pt;
+                int k = 0; while (k < nimg && img_id[k] != imgty) k++;
+                if (!(k < nimg && img[k].f[1] == 5 && img[k].f[5] == 2 && ((t_f32 && img[k].f[0] == t_f32) || (t_s32 && img[k].f[0] == t_s32)))) {
+                    i += len; continue;   // not a float/sint storage texel variable (e.g. the uint atomic one): left untouched
+                }
+                const uint32_t *f = img[k].f; uint32_t tfmt;
+                switch (f[6]) {
+                case 0: tfmt = 0; break;    // Unknown stays Unknown
+                case 3: case 24: tfmt = 33; break;   // R32f / R32i -> R32ui
+                case 6: case 25: tfmt = 35; break;   // Rg32f / Rg32i -> Rg32ui
+                case 1: case 21: tfmt = 30; break;   // Rgba32f / Rgba32i -> Rgba32ui
+                default: FAIL("pool texel image format %u is not Unknown or R32-family", f[6]);
+                }
+                if (f[2] || f[3] || f[4]) FAIL("pool texel image of binding 3 is depth, arrayed or multisample");
+                if (isarr && !lenc) FAIL("pool texel array of binding 3 has no constant length");
+                if (nv == PT_MAXV) FAIL("too many pool texel variables");
+                cls[id] = 1; vid[nv] = id; vimg[nv] = k; varr[nv] = isarr; vlen[nv] = lenc; vfmt[nv] = tfmt; nv++;
+            }
+        }
+        i += len;
+    }
+    if (!nv) { free(cls); free(bind); free(set); free(ty); free(rt); free(ptee); free(timg_of); free(arr_elem); free(arr_len); return NULL; }   // the pre-scan raced a declaration order it could not confirm: nothing to do, err stays empty
+    // New ids: the uint scalar / vectors the module lacks, a uint twin of each taken image type, its array type and pointers
+    uint32_t nb = bound, mk_u = 0, mk_v[5] = {0};
+    if (!t_u32) t_u32 = mk_u = nb++;
+    t_ivec[1] = t_u32;
+    for (int n = 2; n <= 4; n++) if (!t_ivec[n]) t_ivec[n] = mk_v[n] = nb++;
+    uint32_t twin[PT_MAXIMG], twarr[PT_MAXIMG], twparr[PT_MAXIMG], twpimg[PT_MAXIMG], mk_tw[PT_MAXIMG], mk_ta[PT_MAXIMG], mk_pa[PT_MAXIMG], mk_pi[PT_MAXIMG];
+    memset(twin, 0, sizeof twin); memset(twarr, 0, sizeof twarr); memset(twparr, 0, sizeof twparr); memset(twpimg, 0, sizeof twpimg);
+    memset(mk_tw, 0, sizeof mk_tw); memset(mk_ta, 0, sizeof mk_ta); memset(mk_pa, 0, sizeof mk_pa); memset(mk_pi, 0, sizeof mk_pi);
+    for (int k = 0; k < nv; k++) {
+        int m = vimg[k];
+        if (!twin[m]) {
+            for (int j = 0; j < nimg; j++) if (img[j].f[0] == t_u32 && img[j].f[1] == img[m].f[1] && img[j].f[2] == img[m].f[2] && img[j].f[3] == img[m].f[3]
+                                             && img[j].f[4] == img[m].f[4] && img[j].f[5] == img[m].f[5] && img[j].f[6] == vfmt[k]) { twin[m] = img_id[j]; break; }
+            if (!twin[m]) twin[m] = mk_tw[m] = nb++;
+        }
+        if (varr[k] && twarr[m]) { int k0 = 0; while (vimg[k0] != m) k0++; if (vlen[k] != vlen[k0]) FAIL("pool texel variables share an image type with different array lengths"); }
+        if (varr[k] && !twarr[m]) {
+            for (uint32_t a = 0; a < bound; a++) if (arr_elem[a] == twin[m] && arr_len[a] == vlen[k]) { twarr[m] = a; break; }
+            if (!twarr[m]) twarr[m] = mk_ta[m] = nb++;
+        }
+        if (varr[k] && !twparr[m]) {
+            for (uint32_t p = 0; p < bound; p++) if (ptee[p] == twarr[m]) { twparr[m] = p; break; }
+            if (!twparr[m]) twparr[m] = mk_pa[m] = nb++;
+        }
+        if (!twpimg[m]) {
+            for (uint32_t p = 0; p < bound; p++) if (ptee[p] == twin[m]) { twpimg[m] = p; break; }
+            if (!twpimg[m]) twpimg[m] = mk_pi[m] = nb++;
+        }
+    }
+    // Pass 2: copy, retyping (the new types and the moved variables go right before the first function)
+    if (!put_n(&o, w, 5)) FAIL("out of memory");
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (i == first_fn) {
+            if (mk_u) { uint32_t x[4] = {4u << 16 | PT_OpTypeInt, mk_u, 32, 0}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            for (int n = 2; n <= 4; n++) if (mk_v[n]) { uint32_t x[4] = {4u << 16 | PT_OpTypeVector, mk_v[n], t_u32, (uint32_t)n}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            for (int m = 0; m < nimg; m++) {
+                if (mk_tw[m]) {
+                    int k = 0; while (k < nv && vimg[k] != m) k++;
+                    uint32_t x[9] = {9u << 16 | PT_OpTypeImage, mk_tw[m], t_u32}; memcpy(x + 3, img[m].f + 1, 6 * 4); x[8] = vfmt[k];
+                    if (!put_n(&o, x, 9)) FAIL("out of memory");
+                }
+                if (mk_ta[m]) { int k = 0; while (k < nv && vimg[k] != m) k++; uint32_t x[4] = {4u << 16 | PT_OpTypeArray, mk_ta[m], twin[m], vlen[k]}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+                if (mk_pa[m]) { uint32_t x[4] = {4u << 16 | PT_OpTypePointer, mk_pa[m], PT_SCUC, twarr[m]}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+                if (mk_pi[m]) { uint32_t x[4] = {4u << 16 | PT_OpTypePointer, mk_pi[m], PT_SCUC, twin[m]}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
+            }
+            for (int k = 0; k < nv; k++) {
+                uint32_t x[4] = {4u << 16 | PT_OpVariable, varr[k] ? twparr[vimg[k]] : twpimg[vimg[k]], vid[k], PT_SCUC};
+                if (!put_n(&o, x, 4)) FAIL("out of memory");
+            }
+        }
+        if (op == PT_OpVariable && len >= 4 && w[i + 2] < bound && cls[w[i + 2]] == 1 && i < first_fn) { i += len; continue; }   // re-emitted above
+        if ((op == PT_OpAccessChain || op == PT_OpInBoundsAccessChain) && len >= 4 && w[i + 3] < bound && cls[w[i + 3]] == 1) {
+            if (len != 5) FAIL("pool texel access chain with %u words (id %u)", len, w[i + 2]);
+            int k = 0; while (k < nv && vid[k] != w[i + 3]) k++;
+            if (k == nv) FAIL("pool texel access chain on an unknown variable (id %u)", w[i + 3]);
+            if (w[i + 2] >= bound) FAIL("pool texel access chain result id %u out of bounds", w[i + 2]);
+            cls[w[i + 2]] = 2; timg_of[w[i + 2]] = twin[vimg[k]];
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            o.w[o.n - len + 1] = twpimg[vimg[k]];
+            i += len; continue;
+        }
+        if (op == PT_OpLoad && len >= 4 && w[i + 3] < bound && (cls[w[i + 3]] == 2 || cls[w[i + 3]] == 1)) {
+            uint32_t tw;
+            if (cls[w[i + 3]] == 2) tw = timg_of[w[i + 3]];
+            else { int k = 0; while (k < nv && vid[k] != w[i + 3]) k++; tw = twin[vimg[k]]; }
+            if (w[i + 2] >= bound) FAIL("pool texel load result id %u out of bounds", w[i + 2]);
+            cls[w[i + 2]] = 4; timg_of[w[i + 2]] = tw;
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            o.w[o.n - len + 1] = tw;
+            i += len; continue;
+        }
+        if (op == PT_OpCopyObject && len == 4 && w[i + 3] < bound && cls[w[i + 3]] == 4) {
+            if (w[i + 2] >= bound) FAIL("pool texel copy result id %u out of bounds", w[i + 2]);
+            cls[w[i + 2]] = 4; timg_of[w[i + 2]] = timg_of[w[i + 3]];
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            o.w[o.n - len + 1] = timg_of[w[i + 3]];
+            i += len; continue;
+        }
+        if (op == PT_OpImageRead && len >= 5 && w[i + 3] < bound && cls[w[i + 3]] == 4) {
+            uint32_t ft = w[i + 1], r = w[i + 2], n = ft < bound ? ty[ft] : 0, tmp = nb++;
+            if (!n) FAIL("a read of a retyped pool texel image into a non-float/sint type %u", ft);
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            o.w[o.n - len + 1] = t_ivec[n]; o.w[o.n - len + 2] = tmp;
+            uint32_t x[4] = {4u << 16 | PT_OpBitcast, ft, r, tmp}; if (!put_n(&o, x, 4)) FAIL("out of memory");
+            i += len; continue;
+        }
+        if (op == PT_OpImageWrite && len >= 4 && w[i + 1] < bound && cls[w[i + 1]] == 4) {
+            uint32_t tx = w[i + 3], ft = tx < bound ? rt[tx] : 0, n = ft && ft < bound ? ty[ft] : 0, tmp = nb++;
+            if (!n) FAIL("a write of a non-float/sint texel (id %u) into a retyped pool texel image", tx);
+            uint32_t x[4] = {4u << 16 | PT_OpBitcast, t_ivec[n], tmp, tx}; if (!put_n(&o, x, 4)) FAIL("out of memory");
+            if (!put_n(&o, in, len)) FAIL("out of memory");
+            o.w[o.n - len + 3] = tmp;
+            i += len; continue;
+        }
+        int query = op == PT_OpImageQuerySize || op == PT_OpImageQuerySizeLod || op == PT_OpImageQueryLod || op == PT_OpImageQueryLevels || op == PT_OpImageQuerySamples;
+        if (!query && op != 5 && op != 6 && op != 15 && op != PT_OpDecorate && op != 72 && op != 332 && op != 5632 && op != 5633 && i >= first_fn)
+            for (uint32_t k = 1; k < len; k++) if (!(op == 12 && k == 4) && w[i + k] < bound && cls[w[i + k]])
+                FAIL("opcode %u uses a retyped pool texel image (id %u)", op, w[i + k]);
+        if (!put_n(&o, in, len)) FAIL("out of memory");
+        i += len;
+    }
+    o.w[3] = nb;
+    free(cls); free(bind); free(set); free(ty); free(rt); free(ptee); free(timg_of); free(arr_elem); free(arr_len);
+    *out_nw = o.n; return o.w;
+fail:
+    free(cls); free(bind); free(set); free(ty); free(rt); free(ptee); free(timg_of); free(arr_elem); free(arr_len); free(o.w);
+    return NULL;
+#undef FAIL
+}
+
 // vka_spv_instance: an instanced variant of a vertex or pixel shader (vka_draw.c's instanced runs, DM_VK_INSTANCE). Draws that repeat one mesh with only one uniform
 // block's offset changed become one instanced draw: every read of the block at `binding` (the translator's vec4 data[4096] constant buffer) goes to data[i + d],
 // d (vec4 units) a uint vertex input at location `loc`, fed per instance by the replay, and passed on as a flat uint output at the same location; in the pixel shader a

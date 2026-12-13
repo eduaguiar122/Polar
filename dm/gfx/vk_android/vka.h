@@ -483,6 +483,11 @@ int vka_tex_id_storage_info(int id, uint64_t *serial, uint64_t *addr, int *forma
 int vka_tex_id_is_buffer(int id);                   // texture ID id was registered as a buffer texture (no lock)
 // ---------- Buffer textures (vka_tbuf.c) ----------
 VkBufferView vka_tbuf_view(int id, int storage, uint8_t dim);     // a texel buffer view over buffer texture id's guest memory; VK_NULL_HANDLE = none (logged)
+VkBufferView vka_tbuf_view_ex(int id, int storage, uint8_t dim, uint64_t *out_serial, VkFormat *out_orig_fmt, VkFormat *out_view_fmt);   // the same, with the view's unique serial (never 0) and the registration / view VkFormats (either out may be NULL)
+VkBufferView vka_tbuf_null_view(void);   // a shared 16-byte R32_UINT texel buffer view, to clear a pool texel slot (vka_tex.c); VK_NULL_HANDLE if it could not be made
+void vka_tbuf_pool_track(int id, uint64_t addr, uint64_t bytes);   // remember texture ID's guest span installed in Set 1 binding 3, for vka_tbuf_wrote_pool
+void vka_tbuf_pool_untrack(int id);   // forget it (its binding-3 slot was cleared)
+void vka_tbuf_wrote_pool(void);   // dirties only the tracked binding-3 spans' sampled copies (vka_tbuf_wrote per span; a full dirty only if the tracker overflowed)
 int vka_tbuf_pending(int id, uint8_t dim);           // buffer texture id read as an image of shape dim needs its copy refreshed (outside a render pass: vka_tbuf_refresh)
 void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb);   // copies buffer texture id's guest memory into its image (outside a render pass)
 VkImageView vka_tbuf_image_view(int id, uint8_t dim);   // that image's view (after vka_tbuf_refresh); VK_NULL_HANDLE = none
@@ -547,6 +552,7 @@ typedef struct vka_shader {
     struct vka_memu_sh *memu_d;         // a task / mesh shader drawn through compute: its layout and compute / vertex forms (vka_memu.c), made at its first draw
     uint8_t memu;                       // such a form itself: 1 a task / mesh shader as compute (the arena, records and push constant in its layout), 2 a generated vertex shader (the arena)
     uint8_t has_ubo_ind;                // 1 if any binding record reads a handle or pointer from a uniform buffer (*_UBO)
+    uint8_t has_pool_tbuf_rw;           // 1 if any binding record is a writable Set 1 binding 3 pool texel buffer (IMG_POOL STORAGE_TEXEL_BUFFER RW)
     uint16_t tp_ubo_mask;               // bitmask of uniform buffer slots (< 16) holding VKA_BF_TABPOOL handle tables
     uint64_t chash;                     // its library entry's hash (vka_shlib_entry_hash), for the pipeline cache's stamp (vka_pso.c); 0 = not in the library
     struct vka_shader *mono_peer;       // un-remapped peer shader (no 4-set opDecorate DescriptorSet remap) for 1-set monolithic pipelines
