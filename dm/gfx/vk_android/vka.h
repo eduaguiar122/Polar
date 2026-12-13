@@ -493,6 +493,7 @@ VkBufferView vka_tbuf_null_view(void);   // a shared 16-byte R32_UINT texel buff
 void vka_tbuf_pool_track(int id, uint64_t addr, uint64_t bytes);   // remember texture ID's guest span installed in Set 1 binding 3, for vka_tbuf_wrote_pool
 void vka_tbuf_pool_untrack(int id);   // forget it (its binding-3 slot was cleared)
 void vka_tbuf_wrote_pool(void);   // dirties only the tracked binding-3 spans' sampled copies (vka_tbuf_wrote per span; a full dirty only if the tracker overflowed)
+void vka_tbuf_wrote_pool_words(const uint32_t *words, int nw);   // DM_VK_TBUF_POOL_NARROW: narrows vka_tbuf_wrote_pool to tracked spans whose IDs appear in words[] (falls back to full if none match or overflow)
 int vka_tbuf_pending(int id, uint8_t dim);           // buffer texture id read as an image of shape dim needs its copy refreshed (outside a render pass: vka_tbuf_refresh)
 void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb);   // copies buffer texture id's guest memory into its image (outside a render pass)
 void vka_tbuf_refresh_many(const int *ids, const uint8_t *dims, int n, VkCommandBuffer cb);   // DM_VK_TBUF_BATCH: refresh several (id,dim)s with one pre-barrier + copies + one post-barrier for the contiguous ones (sparse ones fall back to vka_tbuf_refresh); outside a render pass

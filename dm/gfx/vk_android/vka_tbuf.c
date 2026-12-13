@@ -35,6 +35,8 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_twrote_gen;
 static _Atomic uint32_t g_tv_retire_gen;
 static _Atomic uint8_t g_fmt_ok[256];   // bit 0: cached, bit 1: uniform texel supported, bit 2: storage texel supported
+typedef struct { uint8_t init, ok; uint32_t max_w, max_h; } tbuf_lin_cap;
+static tbuf_lin_cap g_lin_cap[256][2];   // [VkFormat][mutable], under g_mu: linear 2D sampled+transfer_dst capability for short timg copies (DM_VK_TBUF_LINEAR)
 enum { NTCOPY = 64 };
 typedef struct { uint64_t addr, range, wgen; VkFormat fmt; VkBufferView cv; uint64_t serial; } tcopy_ent;
 static _Atomic uint64_t g_tview_serial;   // next texel buffer view serial (fetch_add + 1: never 0; a slot record's serial, so a reused handle still rewrites its slot)
@@ -421,12 +423,7 @@ void vka_tbuf_pool_untrack(int id) {
     for (int i = 0; i < g_poolspans_n; i++) if (g_poolspans[i].id == id) { g_poolspans[i] = g_poolspans[--g_poolspans_n]; break; }
     pthread_mutex_unlock(&g_ps_mu);
 }
-void vka_tbuf_wrote_pool(void) {
-    poolspan spans[NPOOLSPAN]; int n, ovf;
-    pthread_mutex_lock(&g_ps_mu);
-    n = g_poolspans_n; ovf = g_poolspans_overflow;
-    if (!ovf && n) memcpy(spans, g_poolspans, (size_t)n * sizeof spans[0]);
-    pthread_mutex_unlock(&g_ps_mu);
+static void tbuf_wrote_pool_spans(const poolspan *spans, int n, int ovf) {
     if (!n && !ovf) return;
     int ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
     int ntc = atomic_load_explicit(&g_ntcopy, memory_order_relaxed);
@@ -483,6 +480,51 @@ void vka_tbuf_wrote_pool(void) {
     if (hit) atomic_fetch_add_explicit(&g_twrote_gen, 1, memory_order_release);
     pthread_mutex_unlock(&g_mu);
     if (pool_hit) atomic_store_explicit(&g_pool_tbuf_dirty, 1, memory_order_release);
+}
+void vka_tbuf_wrote_pool(void) {
+    poolspan spans[NPOOLSPAN]; int n, ovf;
+    pthread_mutex_lock(&g_ps_mu);
+    n = g_poolspans_n; ovf = g_poolspans_overflow;
+    if (!ovf && n) memcpy(spans, g_poolspans, (size_t)n * sizeof spans[0]);
+    pthread_mutex_unlock(&g_ps_mu);
+    tbuf_wrote_pool_spans(spans, n, ovf);
+}
+void vka_tbuf_wrote_pool_words(const uint32_t *words, int nw) {
+    poolspan spans[NPOOLSPAN]; int n, ovf;
+    pthread_mutex_lock(&g_ps_mu);
+    n = g_poolspans_n; ovf = g_poolspans_overflow;
+    if (!ovf && n) memcpy(spans, g_poolspans, (size_t)n * sizeof spans[0]);
+    pthread_mutex_unlock(&g_ps_mu);
+    if (!n && !ovf) return;
+    if (ovf || !words || nw <= 0) { tbuf_wrote_pool_spans(spans, n, ovf); return; }
+    enum { HT = 2048 };
+    uint16_t ht[HT];
+    memset(ht, 0, sizeof ht);
+    for (int i = 0; i < n; i++) {
+        uint32_t slot = ((uint32_t)spans[i].id * 2654435761u) >> 21;
+        while (ht[slot]) slot = (slot + 1) & (HT - 1);
+        ht[slot] = (uint16_t)(i + 1);
+    }
+    uint8_t seen[NPOOLSPAN];
+    memset(seen, 0, (size_t)n);
+    poolspan matched[NPOOLSPAN]; int nm = 0;
+    for (int w = 0; w < nw; w++) {
+        uint32_t tid = words[w] & 0xFFFFFu;
+        if (!tid) continue;
+        uint32_t slot = (tid * 2654435761u) >> 21;
+        while (ht[slot]) {
+            int idx = ht[slot] - 1;
+            if ((uint32_t)spans[idx].id == tid) {
+                if (!seen[idx]) { seen[idx] = 1; matched[nm++] = spans[idx]; }
+                break;
+            }
+            slot = (slot + 1) & (HT - 1);
+        }
+    }
+    if (!nm) { tbuf_wrote_pool_spans(spans, n, 0); return; }   // no UBO match: sound fallback to all tracked spans
+    static int nnoted;
+    if (!nnoted++) VLOG("buffer textures: narrowed IMG_POOL write to %d/%d tracked span(s) via compute UBOs (DM_VK_TBUF_POOL_NARROW=0 off)", nm, n);
+    tbuf_wrote_pool_spans(matched, nm, 0);
 }
 int vka_tbuf_pool_dirty(void) {
     return VKA_ENV("DM_VK_TBUF_POOL_SYNC", 1) && atomic_load_explicit(&g_pool_tbuf_dirty, memory_order_acquire) != 0;
@@ -649,6 +691,29 @@ void vka_tbuf_touch_ids(const int *ids, int n, uint64_t cur_frame) {
         pthread_mutex_unlock(&g_mu);
     }
 }
+static int tbuf_linear_ok_locked(VkFormat fmt, VkFormat vfmt, uint32_t w, uint32_t h) {   // (g_mu held)
+    int mut = fmt != vfmt;
+    if ((uint32_t)fmt >= 256u) return 0;
+    tbuf_lin_cap *c = &g_lin_cap[(uint32_t)fmt][mut];
+    if (!c->init) {
+        c->init = 1;
+        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, fmt, &fp);
+        int ok = (fp.linearTilingFeatures & need) == need;
+        if (ok && mut) {
+            VkFormatProperties vp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, vfmt, &vp);
+            ok = (vp.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+        }
+        if (ok) {
+            VkImageFormatProperties ip;
+            VkResult r = vk.vkGetPhysicalDeviceImageFormatProperties(V.pd, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             mut ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, &ip);
+            if (r == VK_SUCCESS) { c->ok = 1; c->max_w = ip.maxExtent.width; c->max_h = ip.maxExtent.height; }
+        }
+    }
+    return c->ok && w <= c->max_w && h <= c->max_h;
+}
 static timg *img_make(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
     uint32_t w, h;
     if (is2d) {
@@ -672,12 +737,14 @@ static timg *img_make(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
         tbuf_span_locked();
         slot = v;
     }
+    int use_lin = is2d && h < 32 && VKA_ENV("DM_VK_TBUF_LINEAR", 1) && tbuf_linear_ok_locked(t->f.vk, vfmt, w, h);
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = t->f.vk != vfmt ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, .imageType = is2d ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_1D,
-                            .format = t->f.vk, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .format = t->f.vk, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = use_lin ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     timg x = {t->addr, t->bytes, 0, 0, 0, 0, 0, 0, t->elems, w, h, 0, t->id, t->format, is2d, 0, 1, 0, 0, 0, vfmt, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0, 0, 0, 0, 0, 0};   // (head_hash, dirty_fence, dyn_streak, dyn_cool, in_tex_pool, dyn_fr start at 0)
     uint64_t alloc_size = 0;
     VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &x.img);
+    if (r && use_lin) { use_lin = 0; ci.tiling = VK_IMAGE_TILING_OPTIMAL; r = vk.vkCreateImage(V.dev, &ci, NULL, &x.img); }
     if (!r) {
         VkMemoryRequirements mr; vk.vkGetImageMemoryRequirements(V.dev, x.img, &mr); alloc_size = mr.size;
         uint32_t ty = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0); if (ty == UINT32_MAX) ty = vka_mem_type(mr.memoryTypeBits, 0, 0);
@@ -689,6 +756,11 @@ static timg *img_make(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = x.img, .viewType = is2d ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_1D, .format = vfmt,
                                     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         r = vk.vkCreateImageView(V.dev, &vi, NULL, &x.v);
+    }
+    if (!r && use_lin) {
+        static int lin_noted;
+        if (!lin_noted++) VLOG("buffer textures: using VK_IMAGE_TILING_LINEAR for short 2D copies (first: %ux%u, alloc %llu B vs est %llu B; DM_VK_TBUF_LINEAR=0 off)",
+                               w, h, (unsigned long long)alloc_size, (unsigned long long)est);
     }
     if (r) {
         if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY) { vka_tex_oom_need(alloc_size); tbuf_evict_until_locked(cur, 0, 0); }   // (vka_tex_oom_need is atomic only: no lock nested under g_mu; the idle copies go to the retire queue, their memory back after the slots are nulled and the fence passes)

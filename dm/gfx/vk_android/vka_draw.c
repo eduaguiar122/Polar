@@ -4930,7 +4930,35 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         if (sb && (uint64_t)dp->x * dp->y * dp->z > ns) spill_dispatch((uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z, ns);
         else vk.vkCmdDispatch(g_cb, (uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z);
     }
-    if (sh[5]->has_pool_tbuf_rw) vka_tbuf_wrote_pool();   // (writable pool texel buffers may have changed: their sampled copies are recopied at their next use in this submission; skipped dispatches returned above and never reach here)
+    if (sh[5]->has_pool_tbuf_rw) {   // (writable pool texel buffers may have changed: their sampled copies are recopied at their next use in this submission; skipped dispatches returned above and never reach here)
+        int narrow = VKA_ENV("DM_VK_TBUF_POOL_NARROW", 1) != 0;
+        uint16_t ubo_mask = 0;
+        if (narrow) {
+            for (unsigned bi = 0; bi < sh[5]->e->bind_count; bi++) {
+                uint8_t bk = sh[5]->b[bi].kind;
+                if (bk == DMSH_VK_KIND_SBUF || bk == DMSH_VK_KIND_GMEM || bk == DMSH_VK_KIND_GMEM_LOG || bk == DMSH_VK_KIND_UBO_PTR || bk == DMSH_VK_KIND_UNKNOWN) { narrow = 0; break; }
+                if ((bk == DMSH_VK_KIND_CBUF || bk == DMSH_VK_KIND_DRVCB) && sh[5]->b[bi].reg < 16) ubo_mask |= (uint16_t)(1u << sh[5]->b[bi].reg);
+            }
+        }
+        if (narrow && ubo_mask) {
+            static uint32_t uwords[8192];   // replay thread only: up to 32 KiB of bound compute UBOs
+            int nw = 0, full = 0;
+            uint16_t m = ubo_mask;
+            while (m && !full) {
+                int r0 = __builtin_ctz(m); m &= (uint16_t)(m - 1);
+                uint64_t ua = d->b.ubo[5][r0].addr, us = d->b.ubo[5][r0].size;
+                if (!ua || us < 4) continue;
+                size_t cnt = (size_t)(us >> 2);
+                if (cnt > 4096 || nw + (int)cnt > 8192) { full = 1; break; }
+                if (!rd_cb(NULL, ua, &uwords[nw], cnt * 4)) { full = 1; break; }
+                nw += (int)cnt;
+            }
+            if (!full && nw > 0) vka_tbuf_wrote_pool_words(uwords, nw);
+            else vka_tbuf_wrote_pool();
+        } else {
+            vka_tbuf_wrote_pool();
+        }
+    }
     disp_count(sh[5]->key, dp->caller, dp->ind ? 0 : (uint64_t)(dp->x > 0 ? dp->x : 0) * (uint64_t)(dp->y > 0 ? dp->y : 0) * (uint64_t)(dp->z > 0 ? dp->z : 0));
     if (sb || vka_nan_on() || VKA_ENV("DM_VK_DISPATCH_ORDER", 0)) vka_barrier(g_cb);   // (a spill: frees the shared memory spill buffer for the next dispatch)
     else {   // "Dispatch order": recorded before the next GPU work that is not a dispatch, unless a barrier comes first
