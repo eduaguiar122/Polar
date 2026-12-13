@@ -500,7 +500,6 @@ VkImageView vka_tbuf_image_view(int id, uint8_t dim);   // that image's view (af
 VkImageView vka_tbuf_image_view_ex(int id, uint8_t dim, uint64_t *serial_out);   // the same, with the timg's unique serial (top bit set: never a vka_img serial) for the bindless slot record
 typedef struct { VkImageView view; uint64_t serial; void *payload; } vka_tbuf_retire;   // one evicted timg awaiting its bindless-slot nulling (vka_tbuf_prune_idle / take / finish below)
 void vka_tbuf_prune_idle(uint64_t cur_frame, int urgent);   // evict idle timg copies over the byte budget (all idle when urgent) into the pending-retire queue; takes no lock of vka_tex.c's
-void vka_tbuf_prerefresh(VkCommandBuffer cb);   // DM_VK_TBUF_PREREFRESH: submission-start batched refresh of last frame's used buffer textures (pending ones only), outside any render pass (vka_tex_prepare)
 int vka_tbuf_take_retired(vka_tbuf_retire **out);   // swap out the pending-retire queue (caller owns it, frees with vka_tbuf_finish_retired); returns the count
 void vka_tbuf_finish_retired(vka_tbuf_retire *list, int n);   // destroy each retired timg after the next fence (+1) and free list; call only once no bindless slot names its view
 uint64_t vka_tbuf_bytes(int *n);   // live timg device-memory bytes (and count when n given); lock-free atomics, safe under any lock

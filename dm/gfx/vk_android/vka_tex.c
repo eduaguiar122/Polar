@@ -4858,7 +4858,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     // retire queue here, with no g_tmu held (g_mu alone inside those calls, never nested); under g_tmu below the
     // bindless slots naming them are nulled, and only after g_tmu is released are they destroyed (fence +1).
     vka_tbuf_retire *tret = NULL; int ntret = 0;
-    vka_tbuf_prune_idle(vka_frame() + 1, 0);   // (the pre-refresh runs at the end of prepare, below: after the gw drain, under pool_use, without g_tmu)
+    vka_tbuf_prune_idle(vka_frame() + 1, 0);
     ntret = vka_tbuf_take_retired(&tret);
     nvn_pool_use(1);   // the re-uploads below read guest storage: no pool is finalized (and unmapped) under them. Taken before g_tmu, as write_tex does
     pthread_mutex_lock(&g_tmu);
@@ -5354,7 +5354,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
         }
     }
     nvn_pool_use(0);   // (write_tex takes it again for each ID, after letting g_tmu go: never twice on one thread)
-    if (!g_set) { g_ntd = g_nsd = 0; if (g_tdflag) memset(g_tdflag, 0, (size_t)TREG_ID_LIMIT); if (g_sdflag) memset(g_sdflag, 0, 4096 * 4); pthread_mutex_unlock(&g_tmu); if (ntret) vka_tbuf_finish_retired(tret, ntret); nvn_pool_use(1); vka_tbuf_prerefresh(cb); nvn_pool_use(0); return; }   // (no bindless set: no slot names a retired view; the +1 fence still protects recorded work; pre-refresh still advances its submission state)
+    if (!g_set) { g_ntd = g_nsd = 0; if (g_tdflag) memset(g_tdflag, 0, (size_t)TREG_ID_LIMIT); if (g_sdflag) memset(g_sdflag, 0, 4096 * 4); pthread_mutex_unlock(&g_tmu); if (ntret) vka_tbuf_finish_retired(tret, ntret); return; }   // (no bindless set: no slot names a retired view; the +1 fence still protects recorded work)
     enum { BATCH = 64 }; VkWriteDescriptorSet w[BATCH]; VkDescriptorImageInfo ii[BATCH]; VkBufferView bv[BATCH]; int nw = 0;
     for (int k = 0; k < g_ntd; k++) {
         int id = g_tdirty[k]; g_tdflag[id] = 0;
@@ -5419,7 +5419,6 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     if (nw) vk.vkUpdateDescriptorSets(V.dev, (uint32_t)nw, w, 0, NULL);
     pthread_mutex_unlock(&g_tmu);
     if (ntret) vka_tbuf_finish_retired(tret, ntret);   // (slots nulled and descriptor writes issued above; the destroy itself waits for fence +1)
-    nvn_pool_use(1); vka_tbuf_prerefresh(cb); nvn_pool_use(0);   // DM_VK_TBUF_PREREFRESH at prepare's end: the gw scan above has drained completed entries, pool_use guards the guest reads, and g_tmu is not held (no nesting with vka_tbuf.c's g_mu)
 }
 
 // ---------- The frame capture (vka_capture.c, DM_NVN_CAPTURE) and its replayer (vka_replay.c) ----------
