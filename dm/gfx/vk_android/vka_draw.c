@@ -1938,6 +1938,17 @@ static void tex_peek_buf_guest(uint64_t key, int st, const vka_res *r, int tid) 
     int rd = scan && cpu_read(addr, chunk, (size_t)scan);
     uint64_t nz = 0; if (rd) for (uint64_t i = 0; i < scan; i++) nz += chunk[i] != 0;
     char hex[176]; hex[0] = 0; rw_hex(chunk, 64, hex);
+    char fstat[80]; fstat[0] = 0;
+    if (rd && fmt == 0xa && scan >= 4) {
+        int nf = (int)(scan / 4), nnan = 0, ninf = 0, maxi = -1; float maxv = 0.0f;
+        for (int i = 0; i < nf; i++) {
+            float v; memcpy(&v, chunk + i * 4, 4);
+            if (v != v) nnan++;
+            else if (v > 3.4e38f || v < -3.4e38f) ninf++;
+            else { float av = v < 0 ? -v : v; if (av > maxv) { maxv = av; maxi = i; } }
+        }
+        snprintf(fstat, sizeof fstat, " f32(nan=%d inf=%d max=%.4g@%d/%d)", nnan, ninf, (double)maxv, maxi, nf);
+    }
     char mid[80]; mid[0] = 0;
     if (!nz && bytes > 4096) {   // a leading all-zero window in a large shared buffer must not read as an empty texture: sample its midpoint too
         uint64_t moff = (bytes / 2) & ~3ull, mlen = bytes - moff < 4096 ? bytes - moff : 4096, mnz = 0;
@@ -1948,9 +1959,9 @@ static void tex_peek_buf_guest(uint64_t key, int st, const vka_res *r, int tid) 
     }
     char ti[384]; vka_tbuf_peek_info(tid, r->dim, ti, sizeof ti);
     uint64_t vka_frame(void);
-    VLOG("tex peek buf: frame %llu shader %016llx stage %d binding %u shape %#x texture ID %d addr %#llx elems %u fmt %#x bytes %llu nz4096 %llu/%llu%s head64 %s%s: %s",
+    VLOG("tex peek buf: frame %llu shader %016llx stage %d binding %u shape %#x texture ID %d addr %#llx elems %u fmt %#x bytes %llu nz4096 %llu/%llu%s%s head64 %s%s: %s",
          (unsigned long long)vka_frame(), (unsigned long long)key, st, r->binding, r->dim, tid, (unsigned long long)addr, elems, fmt,
-         (unsigned long long)bytes, (unsigned long long)nz, (unsigned long long)scan, mid, rd ? "" : "(unreadable, zeros) ", hex, ti);
+         (unsigned long long)bytes, (unsigned long long)nz, (unsigned long long)scan, mid, fstat, rd ? "" : "(unreadable, zeros) ", hex, ti);
 }
 // The volume behind a deferred-lighting index fetch (a 3D RGBA8_UINT texture, the one shape the float nz/TEX_STATS scans
 // skip): its storage guest bytes, once per (serial, address). Same lag caveat as above for a GPU-written volume.

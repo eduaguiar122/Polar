@@ -816,7 +816,9 @@ static void tbuf_verify_done(void *a) {
     free(j);
 }
 static void tbuf_verify_record_locked(VkCommandBuffer cb, int id, VkDeviceSize off, const timg *x, const tb_t *t, int is2d) {
-    if (!is2d || !VKA_ENV("DM_VK_TBUF_VERIFY", 0) || t->elems <= ROW || t->f.bpb != 4) return;
+    int ve = VKA_ENV("DM_VK_TBUF_VERIFY", 0);
+    if (!is2d || !ve || t->elems <= ROW || t->f.bpb != 4) return;
+    if (ve > 1 && vka_frame() < (uint64_t)ve) return;
     static _Atomic int nver;
     if (atomic_load_explicit(&nver, memory_order_relaxed) >= 8) return;
     uint32_t r0[64], r1[64];
