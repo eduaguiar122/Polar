@@ -184,3 +184,38 @@ static inline int vktb_can_skip_refresh(int dirty, uint64_t dirty_fence, uint64_
     if (dirty && (!allow_dirty || done_fence < dirty_fence)) return 0;
     return laid && hash_ok && bytes > 0 && bytes <= max_bytes;
 }
+
+// Adaptive hash backoff for large dynamic buffer textures (vka_tbuf.c, DM_VK_TBUF_HASH_ADAPT): a buffer
+// that changed on VKTB_DYN_STREAK_TRIG consecutive hash checks is hashed only once per cooldown instead of
+// every frame. Pure state machine (unit-tested in t_android_tbuf_hash.c); the caller keeps the state
+// (streak/cool/last_fr, on the timg under g_mu) and acts on the decision.
+enum { VKTB_DYN_MIN_BYTES = 65536 };   // buffers <= 64 KiB never enter cooldown (their hash is cheap)
+enum { VKTB_DYN_STREAK_TRIG = 3 };     // consecutive changed checks that trigger a cooldown
+enum { VKTB_DYN_HASH = 0, VKTB_DYN_SKIP_HASH = 1, VKTB_DYN_PROBE_HASH = 2 };   // vktb_dyn_decide outcomes
+static inline int vktb_dyn_eligible(uint64_t bytes, int adapt_on) {   // may this buffer enter/serve cooldown?
+    return adapt_on && bytes > (uint64_t)VKTB_DYN_MIN_BYTES;
+}
+static inline uint8_t vktb_dyn_cooldown(uint8_t streak) {   // bounded exponential schedule
+    if (streak < VKTB_DYN_STREAK_TRIG) return 0;
+    if (streak == 3) return 4;
+    if (streak == 4) return 8;
+    if (streak == 5) return 16;
+    return 32;
+}
+static inline uint8_t vktb_dyn_streak_add(uint8_t streak) {   // saturating increment on a changed check
+    return streak == 255u ? 255u : (uint8_t)(streak + 1u);
+}
+// One pending check's cooldown step: *cool/*last_fr are the caller's state (updated in place when the
+// cooldown is decremented), fr the current frame. At most one decrement per frame (guarded by *last_fr),
+// however often this is called within it. Returns VKTB_DYN_HASH when hashing should run normally (no
+// cooldown, ineligible buffer, or adapt off), VKTB_DYN_SKIP_HASH while cooling (the caller still refreshes
+// but must not hash: in pending that stores skip_hash in the memo, in refresh it skips the hash), and
+// VKTB_DYN_PROBE_HASH on the frame the cooldown reaches 0 (the caller refreshes and hashes there, storing
+// a fresh baseline the next frame's check compares against; repeated calls in that same frame stay PROBE).
+static inline int vktb_dyn_decide(uint64_t bytes, int adapt_on, uint8_t *cool, uint64_t *last_fr, uint64_t fr) {
+    if (!vktb_dyn_eligible(bytes, adapt_on)) return VKTB_DYN_HASH;
+    if (!*cool)   // never cooling hashes normally; cooling that expired this frame (*last_fr == fr, set by the
+        return (*last_fr && *last_fr == fr) ? VKTB_DYN_PROBE_HASH : VKTB_DYN_HASH;   // decrement) probes again if asked twice in it
+    if (*last_fr != fr) { *last_fr = fr; (*cool)--; }
+    return *cool ? VKTB_DYN_SKIP_HASH : VKTB_DYN_PROBE_HASH;
+}

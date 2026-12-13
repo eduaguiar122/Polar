@@ -4858,7 +4858,39 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     // retire queue here, with no g_tmu held (g_mu alone inside those calls, never nested); under g_tmu below the
     // bindless slots naming them are nulled, and only after g_tmu is released are they destroyed (fence +1).
     vka_tbuf_retire *tret = NULL; int ntret = 0;
-    vka_tbuf_prune_idle(vka_frame() + 1, 0);
+    uint64_t cur_frame = vka_frame() + 1;
+    {   // Stamp every live pool-read buffer texture used before the idle prune below: a PFB readback lags the
+        // submission that read it, so a live copy's last stamp can be frames old while the GPU still reads its
+        // slot — pruning it here nulls the slot and the geometry/lighting read through it vanishes for frames.
+        // Collect the PFB-demanded ids under g_tmu (slots holding tbuf copies, plus the dirty list), release
+        // it, then touch: touch resolves ids under g_tmu's own rules, never alongside g_mu.
+        int stk[256]; int *tids = stk; int tn = 0, tcap = 256, tfull = 0;
+        pthread_mutex_lock(&g_tmu);
+        if (g_pfb_st && !tfull) {
+            for (int src = 0; src < 2 && !tfull; src++) {
+                int sn = src == 0 ? g_tbuf_slots_n : g_ntd;
+                for (int i = 0; i < sn && !tfull; i++) {
+                    int id = src == 0 ? g_tbuf_slots[i] : g_tdirty[i];
+                    if (id <= 0 || id >= (1 << 20) || !(g_pfb_st[id] & (PFB_TBUF_REF | PFB_WANT))) continue;
+                    int dup = 0;
+                    for (int j = 0; j < tn; j++) if (tids[j] == id) { dup = 1; break; }
+                    if (dup) continue;
+                    if (tn == tcap) {
+                        int nc = tcap * 2;
+                        int *np = tids == stk ? malloc((size_t)nc * sizeof *np) : realloc(tids, (size_t)nc * sizeof *np);
+                        if (!np) { tfull = 1; break; }   // (touch the prefix collected so far; the rest keeps its old stamp)
+                        if (tids == stk) memcpy(np, stk, (size_t)tn * sizeof *np);
+                        tids = np; tcap = nc;
+                    }
+                    tids[tn++] = id;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_tmu);
+        if (tn) vka_tbuf_touch_ids(tids, tn, cur_frame);
+        if (tids != stk) free(tids);
+    }
+    vka_tbuf_prune_idle(cur_frame, 0);
     ntret = vka_tbuf_take_retired(&tret);
     nvn_pool_use(1);   // the re-uploads below read guest storage: no pool is finalized (and unmapped) under them. Taken before g_tmu, as write_tex does
     pthread_mutex_lock(&g_tmu);

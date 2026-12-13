@@ -43,8 +43,10 @@ static _Atomic int g_ntcopy;
 static uint64_t g_tc_lo, g_tc_hi;
 typedef struct { uint32_t id, ver, sgen, rgen; int mode; uint8_t cls; VkBufferView v; uint64_t serial; } tbm_ent;
 static tbm_ent g_tbm[256];
-typedef struct { int id, mode; uint8_t dim; uint32_t ver; uint64_t fr, wgen; uint64_t ref_gen; int8_t res; } tpm_ent;
-static tpm_ent g_tpm[256];
+typedef struct { int id, mode; uint8_t dim; uint32_t ver; uint64_t fr, wgen; uint64_t ref_gen; int8_t res; uint64_t hash, head_hash; uint8_t hash_valid, skip_hash; } tpm_ent;   // hash/head_hash: the hash vka_tbuf_pending already computed this frame (refresh reuses it instead of hashing twice); skip_hash: pending decided no hash may run (dirty_inflight or dynamic cooldown)
+enum { NTPEM = 512 };   // (256 collided during refresh_many batches)
+static tpm_ent g_tpm[NTPEM];
+static inline tpm_ent *tpm_slot(int id, uint8_t dim) { return &g_tpm[((uint32_t)id * 7u + dim) & (NTPEM - 1)]; }
 // Replay-thread only, like g_tpm: g_tref_gen bumps at every timg refresh completion, so a cached
 // res=1 can never outlive the copy that made it false (aliased ids re-prove pending after any
 // refresh; writes bump wgen as before).
@@ -285,7 +287,7 @@ VkBufferView vka_tbuf_null_view(void) {
 }
 
 // ---------- Images of buffer textures ----------
-typedef struct { uint64_t addr, bytes, last, copied_frame, hash, last_copied, srefreshes, dirty_stamp; uint32_t elems, w, h, last_nruns; int id, format, is2d, laid, dirty, hash_ok, sparse, need_clear; VkFormat vfmt; VkImage img; VkDeviceMemory mem; VkImageView v; uint64_t serial, alloc_bytes; uint64_t head_hash, dirty_fence; } timg;   // head_hash/dirty_fence: the last copy's head hash and the fence its dirtying write was recorded under (vka_tbuf_hash.h skip)
+typedef struct { uint64_t addr, bytes, last, copied_frame, hash, last_copied, srefreshes, dirty_stamp; uint32_t elems, w, h, last_nruns; int id, format, is2d, laid, dirty, hash_ok, sparse, need_clear; VkFormat vfmt; VkImage img; VkDeviceMemory mem; VkImageView v; uint64_t serial, alloc_bytes; uint64_t head_hash, dirty_fence; uint8_t dyn_streak, dyn_cool; uint64_t dyn_fr; } timg;   // head_hash/dirty_fence: the last copy's head hash and the fence its dirtying write was recorded under (vka_tbuf_hash.h skip); dyn_*: adaptive hash-backoff state (vka_tbuf_hash.h, under g_mu)
 static timg g_i[NIMG]; static _Atomic int g_ni, g_nsparse;
 static _Atomic uint64_t g_timg_serial = 1;      // next timg serial (tagged with the top bit when made: never a vka_img serial in the bindless slot record)
 static _Atomic uint64_t g_tbuf_cached_bytes;    // timg bytes live in g_i (drops at eviction enqueue, before the GPU fence: the budget loop must not over-evict)
@@ -294,6 +296,7 @@ static _Atomic int g_tbuf_live_n;
 uint64_t vka_tbuf_bytes(int *n) { if (n) *n = atomic_load_explicit(&g_tbuf_live_n, memory_order_relaxed); return atomic_load_explicit(&g_tbuf_live_bytes, memory_order_relaxed); }
 static uint64_t g_tb_phys_alias, g_tb_last_fr;
 static uint64_t g_tb_copied, g_tb_skip_clean, g_tb_skip_dirty, g_tb_fast_reject, g_tb_stat_fr;   // refresh/skip accounting (300-frame VLOG in vka_tbuf_pending)
+static uint64_t g_tb_evicted, g_tb_dyn_cool;   // evictions (g_mu, in tbuf_evict_locked) and dynamic-cooldown bypasses, same accounting
 // Per-reason copy triggers at vka_tbuf_pending's `return 1` exits (Batch 2 diagnostics for Batch 3,
 // zero behavior change; relaxed plain increments on the same cold paths as the counters above):
 // no_timg (no cached copy yet), hash_off_or_zero (!hash_ok, incl. never-laid and dirty-with-hashing-off),
@@ -438,6 +441,7 @@ static int tbuf_evict_locked(int slot) {   // (g_mu held): move g_i[slot] to the
     if (c->alloc_bytes) atomic_fetch_sub_explicit(&g_tbuf_cached_bytes, c->alloc_bytes, memory_order_relaxed);   // (the budget stops over-evicting before the fence)
     if (c->sparse) atomic_fetch_sub_explicit(&g_nsparse, 1, memory_order_relaxed);   // (vka_tbuf_wrote stops scanning for sparse physical aliases once none are left)
     g_retire[g_retire_n++] = (vka_tbuf_retire){c->v, c->serial, c};
+    g_tb_evicted++;
     atomic_fetch_add_explicit(&g_twrote_gen, 1, memory_order_release);   // (both memos key on it — vka_tbuf_pending's g_tpm and stage_writes' write memo: neither may serve the retired view)
     memset(&g_i[slot], 0, sizeof g_i[slot]);
     return 1;
@@ -470,6 +474,8 @@ static void tbuf_evict_until_locked(uint64_t cur_frame, int allow_ws, uint64_t t
 }
 static uint64_t g_tbuf_mem_total; static int g_tbuf_mem_known;   // (under g_mu: MemTotal, read once)
 static uint64_t tbuf_budget_locked(void) {   // (g_mu held)
+    uint64_t ovr = vktb_budget_override_mb(VKA_ENV("DM_VK_TBUF_BUDGET_MB", 0));   // (live: > 0 overrides the RAM-class budget; the VKA_ENV slow path is atomic-only while nothing changed, taken here per its own contract)
+    if (ovr) return ovr;
     if (!g_tbuf_mem_known) {
         g_tbuf_mem_known = 1;
         FILE *f = fopen("/proc/meminfo", "r");
@@ -510,6 +516,34 @@ static timg *img_find(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
     }
     return NULL;
 }
+// Stamp the sampled-image copies of buffer textures ids as used at cur_frame, so the idle prune cannot take a
+// copy the GPU read through the pool while its image looked idle (its stamp lags the PFB readback by frames).
+// ids are resolved without g_mu (tb_of and vka_tex_id_class_rec take g_tmu, never held with g_mu; the class
+// gives the pool slot's 2D shape and view format, as write_tex computes them) in bounded chunks, then stamped
+// under one g_mu hold per chunk. An id with no copy (or whose copy went) is a no-op here.
+void vka_tbuf_touch_ids(const int *ids, int n, uint64_t cur_frame) {
+    if (!ids || n <= 0 || !cur_frame) return;
+    enum { TOUCH_CHUNK = 64 };
+    typedef struct { tb_t t; VkFormat vfmt; } touch_ent;
+    for (int base = 0; base < n; base += TOUCH_CHUNK) {
+        int cn = n - base < TOUCH_CHUNK ? n - base : TOUCH_CHUNK, ne = 0;
+        touch_ent ent[TOUCH_CHUNK];
+        for (int i = 0; i < cn; i++) {
+            tb_t t;
+            if (!tb_of(ids[base + i], &t)) continue;
+            int cls = vka_tex_id_class_rec(ids[base + i]);
+            uint8_t dim = (uint8_t)(1 | (cls == 2 ? DMSH_VK_DIM_SINT : cls == 1 ? DMSH_VK_DIM_UINT : 0));
+            ent[ne].t = t; ent[ne].vfmt = tbuf_view_fmt(t.f.view, dim); ne++;
+        }
+        if (!ne) continue;
+        pthread_mutex_lock(&g_mu);
+        for (int i = 0; i < ne; i++) {
+            timg *x = img_find(&ent[i].t, 1, ent[i].vfmt);
+            if (x && x->last < cur_frame) x->last = cur_frame;
+        }
+        pthread_mutex_unlock(&g_mu);
+    }
+}
 static timg *img_make(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
     uint32_t w, h;
     if (is2d) {
@@ -536,7 +570,7 @@ static timg *img_make(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
     VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = t->f.vk != vfmt ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, .imageType = is2d ? VK_IMAGE_TYPE_2D : VK_IMAGE_TYPE_1D,
                             .format = t->f.vk, .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
-    timg x = {t->addr, t->bytes, 0, 0, 0, 0, 0, 0, t->elems, w, h, 0, t->id, t->format, is2d, 0, 1, 0, 0, 0, vfmt, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0};
+    timg x = {t->addr, t->bytes, 0, 0, 0, 0, 0, 0, t->elems, w, h, 0, t->id, t->format, is2d, 0, 1, 0, 0, 0, vfmt, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0, 0, 0, 0, 0};   // (head_hash, dirty_fence, dyn_streak, dyn_cool, dyn_fr start at 0)
     uint64_t alloc_size = 0;
     VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &x.img);
     if (!r) {
@@ -570,8 +604,49 @@ static timg *img_make(const tb_t *t, int is2d, VkFormat vfmt) {   // (g_mu held)
     vka_mem_grew(alloc_size);   // (its stats reads are the lock-free *_nolock atomics/plain reads and vka_tbuf_bytes: it takes neither g_mu nor g_tmu)
     return &g_i[slot];
 }
+static void tpm_store_ex(tpm_ent *pm, int id, uint8_t dim, int mode, uint32_t ver, uint64_t fr, uint64_t wgen, int res, uint64_t hash, uint64_t head_hash, int hash_valid, int skip_hash) {
+    *pm = (tpm_ent){id, mode, dim, ver, fr, wgen, g_tref_gen, (int8_t)res, hash, head_hash, (uint8_t)(hash_valid != 0), (uint8_t)(skip_hash != 0)};
+}
 static void tpm_store(tpm_ent *pm, int id, uint8_t dim, int mode, uint32_t ver, uint64_t fr, uint64_t wgen, int res) {
-    *pm = (tpm_ent){id, mode, dim, ver, fr, wgen, g_tref_gen, (int8_t)res};
+    tpm_store_ex(pm, id, dim, mode, ver, fr, wgen, res, 0, 0, 0, 0);
+}
+// The memo entry refresh may reuse this frame: same id/dim/mode/ver/frame/write/ref generations and a
+// pending-1 verdict. (Read on the replay thread only, like the memo itself; g_tref_gen has not moved since.)
+static const tpm_ent *tpm_reuse(int id, uint8_t dim, int mode, uint32_t ver, uint64_t fr, uint64_t wgen) {
+    const tpm_ent *pm = tpm_slot(id, dim);
+    return pm->id == id && pm->dim == dim && pm->mode == mode && pm->ver == ver && pm->fr == fr && pm->wgen == wgen && pm->ref_gen == g_tref_gen && pm->res == 1 ? pm : NULL;
+}
+// A cached copy's dirtying write is still in flight (its fence has not landed): hashing its guest bytes now
+// may read pre-write RAM, and the copy below would store a hash that does not describe the image, so refresh
+// skips the hash then (the post-lock guard in refresh/refresh_many discards a hash the same way, kept).
+static int tbuf_dirty_inflight(const tb_t *t, int is2d, VkFormat vfmt) {
+    pthread_mutex_lock(&g_mu);
+    timg *x = img_find(t, is2d, vfmt);
+    int r = x && x->dirty && vka_done() < x->dirty_fence;
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
+// Persist one dyn-decide step's decremented cooldown (vka_tbuf_hash.h), re-found under g_mu: it may have
+// been evicted across unlock, in which case there is nothing to persist (a fresh copy starts at 0).
+static void tbuf_dyn_tick_persist(const tb_t *t, int is2d, VkFormat vfmt, uint8_t cool, uint64_t last_fr) {
+    pthread_mutex_lock(&g_mu);
+    timg *x = img_find(t, is2d, vfmt);
+    if (x) { x->dyn_cool = cool; x->dyn_fr = last_fr; }
+    pthread_mutex_unlock(&g_mu);
+}
+// One changed hash check: bump the streak (saturating) and, at the trigger, arm the cooldown. Returns 1
+// when a cooldown was armed (the memo then stores skip_hash with no reusable hash).
+static int tbuf_dyn_mismatch(const tb_t *t, int is2d, VkFormat vfmt, int adapt_on, uint64_t fr) {
+    if (!vktb_dyn_eligible(t->bytes, adapt_on)) return 0;
+    pthread_mutex_lock(&g_mu);
+    timg *x = img_find(t, is2d, vfmt);
+    int enter = 0;
+    if (x) {
+        x->dyn_streak = vktb_dyn_streak_add(x->dyn_streak);
+        if (x->dyn_streak >= VKTB_DYN_STREAK_TRIG) { x->dyn_cool = vktb_dyn_cooldown(x->dyn_streak); x->dyn_fr = fr; enter = 1; }
+    }
+    pthread_mutex_unlock(&g_mu);
+    return enter;
 }
 int vka_tbuf_pending(int id, uint8_t dim) {
     if (!vka_tex_id_is_buffer(id)) return 0;
@@ -581,11 +656,12 @@ int vka_tbuf_pending(int id, uint8_t dim) {
     uint64_t fr = vka_frame() + 1, wgen = atomic_load_explicit(&g_twrote_gen, memory_order_acquire);   // (+1: never 0, so frame 0 copies are distinguished from uncopied)
     if (fr >= g_tb_stat_fr + 300) {   // the refresh/skip accounting, every 300 frames
         g_tb_stat_fr = fr;
-        if (g_tb_copied | g_tb_skip_clean | g_tb_skip_dirty | g_tb_fast_reject | g_tb_no_timg | g_tb_hash_off | g_tb_over_cap | g_tb_dirty_inflight | g_tb_gw_unhashable | g_tb_hash_mismatch | g_tb_sparse_dirty) VLOG("tbuf refreshes: %llu copied, %llu skipped (clean %llu, dirty %llu, fast-reject %llu; DM_VK_TBUF_HASH_MAX_KB/DM_VK_TBUF_HASH_DIRTY/DM_VK_TBUF_BATCH) [copy reasons: no_timg %llu, hash_off_or_zero %llu, over_cap %llu, dirty_inflight %llu, gw_unhashable %llu, hash_mismatch %llu, sparse_dirty %llu]", (unsigned long long)g_tb_copied, (unsigned long long)(g_tb_skip_clean + g_tb_skip_dirty), (unsigned long long)g_tb_skip_clean, (unsigned long long)g_tb_skip_dirty, (unsigned long long)g_tb_fast_reject, (unsigned long long)g_tb_no_timg, (unsigned long long)g_tb_hash_off, (unsigned long long)g_tb_over_cap, (unsigned long long)g_tb_dirty_inflight, (unsigned long long)g_tb_gw_unhashable, (unsigned long long)g_tb_hash_mismatch, (unsigned long long)g_tb_sparse_dirty);
+        if (g_tb_copied | g_tb_skip_clean | g_tb_skip_dirty | g_tb_fast_reject | g_tb_no_timg | g_tb_hash_off | g_tb_over_cap | g_tb_dirty_inflight | g_tb_gw_unhashable | g_tb_hash_mismatch | g_tb_sparse_dirty | g_tb_evicted | g_tb_dyn_cool) VLOG("tbuf refreshes: %llu copied, %llu skipped (clean %llu, dirty %llu, fast-reject %llu; DM_VK_TBUF_HASH_MAX_KB/DM_VK_TBUF_HASH_DIRTY/DM_VK_TBUF_BATCH) [copy reasons: no_timg %llu, hash_off_or_zero %llu, over_cap %llu, dirty_inflight %llu, gw_unhashable %llu, hash_mismatch %llu, sparse_dirty %llu, evicted %llu, dyn_cool %llu]", (unsigned long long)g_tb_copied, (unsigned long long)(g_tb_skip_clean + g_tb_skip_dirty), (unsigned long long)g_tb_skip_clean, (unsigned long long)g_tb_skip_dirty, (unsigned long long)g_tb_fast_reject, (unsigned long long)g_tb_no_timg, (unsigned long long)g_tb_hash_off, (unsigned long long)g_tb_over_cap, (unsigned long long)g_tb_dirty_inflight, (unsigned long long)g_tb_gw_unhashable, (unsigned long long)g_tb_hash_mismatch, (unsigned long long)g_tb_sparse_dirty, (unsigned long long)g_tb_evicted, (unsigned long long)g_tb_dyn_cool);
         g_tb_copied = g_tb_skip_clean = g_tb_skip_dirty = g_tb_fast_reject = 0;
         g_tb_no_timg = g_tb_hash_off = g_tb_over_cap = g_tb_dirty_inflight = g_tb_gw_unhashable = g_tb_hash_mismatch = g_tb_sparse_dirty = 0;
+        g_tb_evicted = g_tb_dyn_cool = 0;
     }
-    tpm_ent *pm = &g_tpm[((uint32_t)id * 7u + dim) & 255u];
+    tpm_ent *pm = tpm_slot(id, dim);
     if (pm->id == id && pm->dim == dim && pm->mode == mode && pm->ver == ver && pm->fr == fr && pm->wgen == wgen && pm->ref_gen == g_tref_gen) return pm->res;
     tb_t t; int is2d;
     if (!shape(dim, &is2d) || !tb_of(id, &t)) return 0;
@@ -616,31 +692,53 @@ int vka_tbuf_pending(int id, uint8_t dim) {
     // write has landed (vktb_can_skip_refresh's fence rule; the hash itself refuses pending opaques).
     int t_dirty = x->dirty, t_laid = x->laid, t_hok = x->hash_ok;
     uint64_t dfr = x->dirty_fence, old_hash = x->hash, old_head = x->head_hash;
+    uint8_t t_dyn_cool = x->dyn_cool; uint64_t t_dyn_fr = x->dyn_fr;
     pthread_mutex_unlock(&g_mu);
+    int dyn_adapt = VKA_ENV("DM_VK_TBUF_HASH_ADAPT", 1) != 0;
+    if (vktb_dyn_eligible(t.bytes, dyn_adapt)) {
+        uint8_t dcool = t_dyn_cool; uint64_t dlast = t_dyn_fr;
+        int dyn_dec = vktb_dyn_decide(t.bytes, dyn_adapt, &dcool, &dlast, fr);
+        if (dyn_dec != VKTB_DYN_HASH) {   // cooling (skip this frame's hash) or the probe frame (refresh re-baselines)
+            tbuf_dyn_tick_persist(&t, is2d, vfmt, dcool, dlast);
+            g_tb_dyn_cool++;
+            tpm_store_ex(pm, id, dim, mode, ver, fr, wgen, 1, 0, 0, 0, dyn_dec == VKTB_DYN_SKIP_HASH);
+            return 1;
+        }
+    }
     uint64_t hcap = tbuf_hash_max(), done = vka_done();   // one fence snapshot for the gate and its reason counter below
+    uint64_t pend_hash = 0, pend_head = 0; int pend_valid = 0, pend_skip = 0;   // for the memo below: refresh reuses a hash computed here instead of hashing twice (unless a dynamic cooldown starts, or none ran / it was refused)
     if (vktb_can_skip_refresh(t_dirty, dfr, done, t_laid, t_hok, t.bytes, hcap, VKA_ENV("DM_VK_TBUF_HASH_DIRTY", 1) != 0)) {
         uint64_t h = 0, hh = 0;
         int rc = vka_tex_gw_hash(t.addr, t.bytes, &h, &hh, old_head, t.bytes > 4096);
-        if (rc < 0) g_tb_fast_reject++;
+        if (rc < 0) {   // head mismatch proves the bytes changed: a dynamic-buffer mismatch (no full hash to reuse)
+            g_tb_fast_reject++;
+            if (tbuf_dyn_mismatch(&t, is2d, vfmt, dyn_adapt, fr)) pend_skip = 1;
+        }
         else if (rc == 1 && h == old_hash) {
+            pend_hash = h; pend_head = hh; pend_valid = 1;   // (kept for the memo if the recheck below loses its race; refresh then reuses this hash — its memo key still carries this frame's wgen, so a write that raced us invalidates it there)
             pthread_mutex_lock(&g_mu);
             x = img_find(&t, is2d, vfmt);
             if (x && x->laid && x->hash_ok && x->hash == old_hash && atomic_load_explicit(&g_twrote_gen, memory_order_acquire) == wgen && (!x->dirty || vka_done() >= x->dirty_fence)) {
                 if (x->dirty) g_tb_skip_dirty++; else g_tb_skip_clean++;
                 x->dirty = 0; x->copied_frame = fr; x->last = fr;
+                x->dyn_streak = 0; x->dyn_cool = 0;   // unchanged bytes end any dynamic streak (hash match)
                 pthread_mutex_unlock(&g_mu);
                 tpm_store(pm, id, dim, mode, ver, fr, wgen, 0);
                 return 0;
             }
             pthread_mutex_unlock(&g_mu);
-            g_tb_hash_mismatch++;   // the hash matched but the recheck raced a write/eviction: counted here (the copy trigger is the moved state, not the bytes)
+            g_tb_hash_mismatch++;   // the hash matched but the recheck raced a write/eviction: counted here (the copy trigger is the moved state, not the bytes; not a dynamic mismatch — the bytes matched)
         }
         else if (rc == 0) g_tb_gw_unhashable++;
-        else g_tb_hash_mismatch++;   // rc == 1 && h != old_hash: bytes changed somewhere past the head
-    } else if (t_dirty && done < dfr) g_tb_dirty_inflight++;
+        else {   // rc == 1 && h != old_hash: bytes changed somewhere past the head
+            g_tb_hash_mismatch++;
+            pend_hash = h; pend_head = hh; pend_valid = 1;
+            if (tbuf_dyn_mismatch(&t, is2d, vfmt, dyn_adapt, fr)) { pend_skip = 1; pend_valid = 0; }   // entering cooldown: refresh must not reuse (it must not hash either — see skip_hash)
+        }
+    } else if (t_dirty && done < dfr) { g_tb_dirty_inflight++; pend_skip = 1; }   // in flight: no hash here, and none in refresh either (it would read pre-write RAM and be discarded there)
     else if (t.bytes > hcap) g_tb_over_cap++;
     else g_tb_hash_off++;   // !hash_ok or !laid (never laid implies no stored hash), or dirty with DM_VK_TBUF_HASH_DIRTY=0
-    tpm_store(pm, id, dim, mode, ver, fr, wgen, 1);   // memoize pending-1: make_images' real run re-checks immediately (same draw, no refresh in between) and hits this without re-hashing; any refresh bumps g_tref_gen, any write bumps wgen
+    tpm_store_ex(pm, id, dim, mode, ver, fr, wgen, 1, pend_hash, pend_head, pend_valid, pend_skip);   // memoize pending-1: make_images' real run re-checks immediately (same draw, no refresh in between) and hits this without re-hashing; any refresh bumps g_tref_gen, any write bumps wgen
     return 1;
 }
 void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
@@ -649,7 +747,11 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
     if (!shape(dim, &is2d)) { VRED_ONCE("buffer texture ID %d read as an image of shape %#x (not 1D or 2D): not bound", id, dim); return; }
     VkFormat vfmt = tbuf_view_fmt(t.f.view, dim);
     uint64_t h = 0, hh = 0, hmax = tbuf_hash_max();
-    int hok = t.bytes <= hmax && vka_tex_gw_hash(t.addr, t.bytes, &h, &hh, 0, 0) == 1;   // 0 when over the cap, hashing is off, or a pending opaque write prevents hashing (the copy below still reads the landed bytes)
+    int hok = 0;
+    const tpm_ent *pm = tpm_reuse(id, dim, tbuf_mode(), vka_tex_id_ver(id), vka_frame() + 1, atomic_load_explicit(&g_twrote_gen, memory_order_acquire));
+    if (pm && pm->skip_hash) hok = 0;   // pending already decided: no hash this frame (dirty in flight, or dynamic cooldown) — hashing again would be discarded by the guard below anyway
+    else if (pm && pm->hash_valid && t.bytes <= hmax) { h = pm->hash; hh = pm->head_hash; hok = 1; }   // pending hashed these bytes moments ago: reuse it, no second full hash
+    else if (t.bytes <= hmax && !tbuf_dirty_inflight(&t, is2d, vfmt)) hok = vka_tex_gw_hash(t.addr, t.bytes, &h, &hh, 0, 0) == 1;   // 0 when over the cap, hashing is off, a dirty write is in flight, or a pending opaque write prevents hashing (the copy below still reads the landed bytes)
     pthread_mutex_lock(&g_mu);
     timg *x = img_find(&t, is2d, vfmt); if (!x) x = img_make(&t, is2d, vfmt);
     uint64_t fr = vka_frame() + 1;   // (+1: never 0)
@@ -794,6 +896,8 @@ void vka_tbuf_refresh_many(const int *ids, const uint8_t *dims, int n, VkCommand
     int fb_ids[64];
     uint8_t fb_dims[64];
     int ne = 0, nfb = 0;
+    const int pmode = tbuf_mode();   // the memo snapshot comes from this pre-lock loop: no copy has bumped g_tref_gen yet, so pending's hashes are still reusable here
+    const uint64_t pfr = vka_frame() + 1, pwgen = atomic_load_explicit(&g_twrote_gen, memory_order_acquire), phmax = tbuf_hash_max();
     for (int i = 0; i < n; i++) {
         int id = ids[i];
         uint8_t dim = dims[i];
@@ -806,7 +910,10 @@ void vka_tbuf_refresh_many(const int *ids, const uint8_t *dims, int n, VkCommand
         e->dim = dim;
         if (!shape(dim, &e->is2d) || !tb_of(id, &e->t)) continue;   // refresh would refuse it too (logged there for shape)
         e->vfmt = tbuf_view_fmt(e->t.f.view, dim);
-        if (e->t.bytes <= tbuf_hash_max()) e->hok = vka_tex_gw_hash(e->t.addr, e->t.bytes, &e->h, &e->hh, 0, 0) == 1;
+        const tpm_ent *pm = tpm_reuse(id, dim, pmode, vka_tex_id_ver(id), pfr, pwgen);
+        if (pm && pm->skip_hash) e->hok = 0;   // pending decided: no hash this frame (dirty in flight, or dynamic cooldown)
+        else if (pm && pm->hash_valid && e->t.bytes <= phmax) { e->h = pm->hash; e->hh = pm->head_hash; e->hok = 1; }   // pending's hash of these bytes, reused: no second full hash
+        else if (e->t.bytes <= phmax && !tbuf_dirty_inflight(&e->t, e->is2d, e->vfmt)) e->hok = vka_tex_gw_hash(e->t.addr, e->t.bytes, &e->h, &e->hh, 0, 0) == 1;
         ne++;
     }
     uint64_t fr = vka_frame() + 1;

@@ -10,7 +10,10 @@
 #define VKTB_MIB (1ull << 20)
 #define VKTB_8GB (8704ULL << 20)   // the 8 GB class (<= 8.5 GiB), as vka_texlimit.h's VKTL_8GB
 #define VKTB_6GB (6144ULL << 20)   // the low-RAM boundary below the 8 GB class
-enum { VKTB_MIN_AGE = 3 };         // entries used within this many frames are the working set: cur_frame - last < 3
+enum { VKTB_MIN_AGE = 30 };        // entries used within this many frames are the working set: cur_frame - last < 30
+// (30, not 3: a live pool-sampled timg's PFB readback can lag its last-frame stamp by several frames, and a
+// working set over the soft budget must not be evicted-and-recopied every ~2 s; idle entries still go within
+// ~1 s at 30 fps, and vka_tex_prepare touches PFB-live ids before the prune regardless of age)
 // The soft budget for the cached timg copies: 192 MiB at or below the 6 GB class (low-RAM devices unchanged),
 // 256 MiB on the 8 GB class (the working set it was measured at ~196 MiB thrashed at 192: evict-and-recopy
 // entries used every 2-3 frames), 384 MiB above it (0 = unknown: the larger)
@@ -18,6 +21,12 @@ static inline uint64_t vktb_budget_bytes(uint64_t mem_total) {
     if (!mem_total) return 384ULL << 20;
     if (mem_total <= VKTB_6GB) return 192ULL << 20;
     return mem_total <= VKTB_8GB ? 256ULL << 20 : 384ULL << 20;
+}
+// An explicit soft budget (DM_VK_TBUF_BUDGET_MB, MiB) as bytes; <= 0 means auto (the caller then reads the
+// RAM-class budget above). No clamping beyond the int->uint64 widening: the budget is soft (a working set
+// past it stays), so an extreme value only ever under- or over-evicts idle copies, never the working set.
+static inline uint64_t vktb_budget_override_mb(int mb) {
+    return mb > 0 ? (uint64_t)(uint32_t)mb * VKTB_MIB : 0;
 }
 // The best victim among n entries (lasts[i] = the frame each was last copied/used, 0 = never: evicted first;
 // bytes[i] = its allocation, 0 = an empty slot, skipped), or -1 when none may go. Without allow_ws the working set

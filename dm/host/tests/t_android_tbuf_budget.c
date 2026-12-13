@@ -1,7 +1,7 @@
 // The buffer-texture timg cache's budget and victim choice (dm/gfx/vk_android/vka_tbuf_budget.h; vka_tbuf.c):
 // 192 MiB at or below the 6 GB class, 256 MiB on the 8 GB class, 384 MiB above it (and when MemTotal is
-// unknown); an entry used within the last 3 frames (age < 3) is the working set and is skipped unless
-// allow_ws; a never-copied entry (last 0) goes
+// unknown), or an explicit DM_VK_TBUF_BUDGET_MB override; an entry used within the last 30 frames
+// (age < 30) is the working set and is skipped unless allow_ws; a never-copied entry (last 0) goes
 // first; the oldest goes otherwise, ties by the larger entry; empty slots and a NULL/empty table give no victim
 #include "../../gfx/vk_android/vka_tbuf_budget.h"
 #include <stdio.h>
@@ -23,6 +23,14 @@ int main(void) {
     CHECK(vktb_budget_bytes(VKTB_6GB + MIB) == 256ULL * MIB, "just above 6 GB joins the 8 GB class: %llu", (unsigned long long)vktb_budget_bytes(VKTB_6GB + MIB));
     CHECK(vktb_budget_bytes(4 * 1024 * MIB) == 192ULL * MIB, "4 GiB device: %llu", (unsigned long long)vktb_budget_bytes(4 * 1024 * MIB));
 
+    // The explicit override (DM_VK_TBUF_BUDGET_MB): MiB as bytes, <= 0 = auto (0 sentinel for the caller)
+    CHECK(VKTB_MIN_AGE == 30, "working-set age %d", VKTB_MIN_AGE);
+    CHECK(vktb_budget_override_mb(0) == 0, "override 0 = auto");
+    CHECK(vktb_budget_override_mb(-5) == 0, "override negative = auto");
+    CHECK(vktb_budget_override_mb(1) == MIB, "override 1 MiB: %llu", (unsigned long long)vktb_budget_override_mb(1));
+    CHECK(vktb_budget_override_mb(256) == 256ULL * MIB, "override 256 MiB: %llu", (unsigned long long)vktb_budget_override_mb(256));
+    CHECK(vktb_budget_override_mb(512) == 512ULL * MIB, "override 512 MiB: %llu", (unsigned long long)vktb_budget_override_mb(512));
+
     // No victim: empty table, NULL arrays, every slot empty
     uint64_t one_last[] = {7}, one_bytes[] = {MIB};
     CHECK(vktb_pick_victim(one_last, one_bytes, 0, 10, 0) == -1, "n=0");
@@ -39,18 +47,25 @@ int main(void) {
     uint64_t l0[] = {90, 0, 10}, b0[] = {64 * MIB, MIB, 32 * MIB};
     CHECK(vktb_pick_victim(l0, b0, 3, 100, 0) == 1, "never-copied entry first");
 
-    // Working set: age < 3 (current frame, the previous two frames, or stamped in the future) is skipped without allow_ws
-    uint64_t lw[] = {100, 99, 97, 150}, bw[] = {MIB, MIB, MIB, MIB};   // cur 100: ages 0, 1, 3, future
-    CHECK(vktb_pick_victim(lw, bw, 4, 100, 0) == 2, "only the age-3 entry may go");
+    // Working set: age < 30 (current frame through 29 frames ago, or stamped in the future) is skipped
+    // without allow_ws; age 30 is the first evictable age. (30 frames span a PFB readback lag plus the
+    // multi-frame cadence of pool-sampled buffers, so the active working set is not churned every ~2 s.)
+    uint64_t lw[] = {100, 99, 97, 150}, bw[] = {MIB, MIB, MIB, MIB};   // cur 100: ages 0, 1, 3, future: all protected
+    CHECK(vktb_pick_victim(lw, bw, 4, 100, 0) == -1, "ages 0/1/3/future: all working set, no victim");
     CHECK(vktb_pick_victim(lw, bw, 4, 100, 1) == 2, "allow_ws: the oldest (97) still goes first");
+    uint64_t lb[] = {71, 70}, bb[] = {MIB, MIB};   // cur 100: ages 29 (protected), 30 (evictable)
+    CHECK(vktb_pick_victim(lb, bb, 2, 100, 0) == 1, "only the age-30 entry may go");
+    CHECK(vktb_pick_victim(lb, bb, 2, 100, 1) == 1, "allow_ws: the oldest (70, age 30) still goes first");
     uint64_t lws[] = {100, 99}, bws[] = {MIB, 9 * MIB};
     CHECK(vktb_pick_victim(lws, bws, 2, 100, 0) == -1, "all working set: no victim");
     CHECK(vktb_pick_victim(lws, bws, 2, 100, 1) == 1, "allow_ws fallback: the older of the working set (99)");
     uint64_t lnow[] = {100}, bnow[] = {MIB};
-    CHECK(vktb_pick_victim(lnow, bnow, 1, 100, 0) == -1, "used this frame: protected");
-    CHECK(vktb_pick_victim(lnow, bnow, 1, 101, 0) == -1, "used last frame (age 1): protected");
-    CHECK(vktb_pick_victim(lnow, bnow, 1, 102, 0) == -1, "used 2 frames ago (age 2): still protected");
-    CHECK(vktb_pick_victim(lnow, bnow, 1, 103, 0) == 0, "age 3: evictable");
+    CHECK(vktb_pick_victim(lnow, bnow, 1, 100, 0) == -1, "used this frame (age 0): protected");
+    for (uint64_t age = 1; age < 30; age++)
+        CHECK(vktb_pick_victim(lnow, bnow, 1, 100 + age, 0) == -1, "age %llu: protected", (unsigned long long)age);
+    CHECK(vktb_pick_victim(lnow, bnow, 1, 130, 0) == 0, "age 30: evictable");
+    CHECK(vktb_pick_victim(lnow, bnow, 1, 131, 0) == 0, "age 31: evictable");
+    CHECK(vktb_pick_victim(lnow, bnow, 1, 129, 1) == 0, "allow_ws evicts even at age 29");
 
     // last 0 is never the working set, even at frame 1
     uint64_t lz[] = {0}, bz[] = {MIB};
@@ -63,6 +78,6 @@ int main(void) {
     CHECK(vktb_pick_victim(lt2, bt2, 2, 100, 0) == 0, "tie on age and size: the lower index");
 
     if (g_fail) { printf("t_android_tbuf_budget: %d FAILED\n", g_fail); return 1; }
-    printf("PASS: tbuf budget (vka_tbuf_budget.h): 192/256/384 MiB by RAM class, working set (age < 3) protected, LRU with size tie-break\n");
+    printf("PASS: tbuf budget (vka_tbuf_budget.h): 192/256/384 MiB by RAM class (+ explicit MB override), working set (age < 30) protected, LRU with size tie-break\n");
     return 0;
 }

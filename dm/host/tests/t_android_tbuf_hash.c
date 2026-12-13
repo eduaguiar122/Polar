@@ -1,7 +1,8 @@
 // The buffer-texture content hash (dm/gfx/vk_android/vka_tbuf_hash.h; vka_tbuf.c via
 // vka_tex_gw_hash in vka_tex.c): streaming in arbitrary chunks equals the one-shot hash the
 // pre-Batch-1 tbuf_hash computed over a contiguous buffer; the head hash covers first+last
-// bytes; the skip decision never fires for an in-flight GPU write (done < dirty fence).
+// bytes; the skip decision never fires for an in-flight GPU write (done < dirty fence); the
+// adaptive dynamic-buffer backoff (streak/cooldown/probe) follows its bounded schedule.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,26 @@ static uint64_t ref_hash(const uint8_t *p, size_t n0) {
     hh *= 0xbf58476d1ce4e5b9ull;
     hh ^= hh >> 32;
     return hh;
+}
+
+// The adaptive-backoff pending step as vka_tbuf_pending drives it: decide (decrement at most once a
+// frame); SKIP_HASH copies without hashing and leaves the streak; PROBE_HASH copies and hashes a fresh
+// baseline (the streak is untouched there — the next HASH check compares against it); HASH compares and
+// a change bumps the streak (arming the cooldown at the trigger), a match resets streak and cooldown.
+typedef struct { uint8_t streak, cool; uint64_t last; } dyn_sim;
+static int dyn_sim_pending(dyn_sim *s, uint64_t bytes, int adapt, uint64_t fr, int changed, int *did_hash) {
+    int dec = vktb_dyn_decide(bytes, adapt, &s->cool, &s->last, fr);
+    *did_hash = 0;
+    if (dec == VKTB_DYN_SKIP_HASH) return 1;
+    if (dec == VKTB_DYN_PROBE_HASH) { *did_hash = 1; return 1; }
+    *did_hash = 1;
+    if (changed) {
+        if (vktb_dyn_eligible(bytes, adapt)) {   // (tbuf_dyn_mismatch: ineligible buffers never bump the streak)
+            s->streak = vktb_dyn_streak_add(s->streak);
+            if (s->streak >= VKTB_DYN_STREAK_TRIG) { s->cool = vktb_dyn_cooldown(s->streak); s->last = fr; }
+        }
+    } else { s->streak = 0; s->cool = 0; }
+    return changed ? 1 : 0;
 }
 
 int main(void) {
@@ -142,6 +163,69 @@ int main(void) {
         }
         CHECK(vktb_hash_oneshot4(buf, 64) != vktb_hash_oneshot4(buf, 65), "oneshot4 length sensitivity");
         CHECK(vktb_hash_oneshot4(buf, 33) != vktb_hash_oneshot4(buf + 32, 33), "oneshot4 lane-content sensitivity");
+    }
+    // Adaptive dynamic-buffer backoff (DM_VK_TBUF_HASH_ADAPT): schedule, eligibility, streak, state machine
+    CHECK(VKTB_DYN_MIN_BYTES == 65536, "dyn min bytes %d", VKTB_DYN_MIN_BYTES);
+    CHECK(VKTB_DYN_STREAK_TRIG == 3, "dyn trigger %d", VKTB_DYN_STREAK_TRIG);
+    CHECK(vktb_dyn_cooldown(0) == 0 && vktb_dyn_cooldown(1) == 0 && vktb_dyn_cooldown(2) == 0, "cooldown below trigger");
+    CHECK(vktb_dyn_cooldown(3) == 4, "cooldown streak 3 -> 4");
+    CHECK(vktb_dyn_cooldown(4) == 8, "cooldown streak 4 -> 8");
+    CHECK(vktb_dyn_cooldown(5) == 16, "cooldown streak 5 -> 16");
+    CHECK(vktb_dyn_cooldown(6) == 32 && vktb_dyn_cooldown(7) == 32 && vktb_dyn_cooldown(255) == 32, "cooldown capped at 32");
+    CHECK(!vktb_dyn_eligible(65536, 1) && !vktb_dyn_eligible(65535, 1) && !vktb_dyn_eligible(1, 1), "<= 64 KiB never eligible");
+    CHECK(vktb_dyn_eligible(65537, 1) && vktb_dyn_eligible(1ull << 20, 1), "> 64 KiB eligible when adapt on");
+    CHECK(!vktb_dyn_eligible(1ull << 20, 0), "adapt off: never eligible");
+    CHECK(vktb_dyn_streak_add(0) == 1 && vktb_dyn_streak_add(2) == 3 && vktb_dyn_streak_add(254) == 255 && vktb_dyn_streak_add(255) == 255, "streak saturates at 255");
+    {   // a small buffer (or adapt off) hashes normally and its would-be cooldown state is untouched
+        uint8_t cool = 4; uint64_t last = 10;
+        CHECK(vktb_dyn_decide(65536, 1, &cool, &last, 11) == VKTB_DYN_HASH && cool == 4 && last == 10, "64 KiB buffers never cool down");
+        CHECK(vktb_dyn_decide(1ull << 20, 0, &cool, &last, 11) == VKTB_DYN_HASH && cool == 4 && last == 10, "adapt off never cools down");
+        cool = 0; last = 7;
+        CHECK(vktb_dyn_decide(1ull << 20, 1, &cool, &last, 99) == VKTB_DYN_HASH && cool == 0 && last == 7, "no cooldown: hash, state untouched");
+    }
+    {   // full walk: 3 changes arm 4; cooling skips (one decrement per frame however often asked); the
+        // frame the cooldown reaches 0 probes (refresh hashes a baseline; repeated asks stay PROBE);
+        // a change there re-arms 8, then 16, then 32; a match after a probe resets streak/cool to 0.
+        dyn_sim s = {0, 0, 0}; int dh = 0;
+        const uint64_t big = 1ull << 20;
+        CHECK(dyn_sim_pending(&s, big, 1, 1, 1, &dh) == 1 && dh && s.streak == 1 && s.cool == 0, "change 1: streak 1, still hashing");
+        CHECK(dyn_sim_pending(&s, big, 1, 2, 1, &dh) == 1 && dh && s.streak == 2 && s.cool == 0, "change 2: streak 2, still hashing");
+        CHECK(dyn_sim_pending(&s, big, 1, 3, 1, &dh) == 1 && dh && s.streak == 3 && s.cool == 4 && s.last == 3, "change 3: streak 3 arms cooldown 4");
+        CHECK(dyn_sim_pending(&s, big, 1, 4, 1, &dh) == 1 && !dh && s.streak == 3 && s.cool == 3, "cooling frame 4: skip hash, cool 3");
+        CHECK(dyn_sim_pending(&s, big, 1, 4, 1, &dh) == 1 && !dh && s.cool == 3, "same frame again: no second decrement");
+        CHECK(dyn_sim_pending(&s, big, 1, 5, 0, &dh) == 1 && !dh && s.cool == 2, "cooling frame 5: skip (even unchanged), cool 2");
+        CHECK(dyn_sim_pending(&s, big, 1, 6, 1, &dh) == 1 && !dh && s.cool == 1, "cooling frame 6: skip hash, cool 1");
+        CHECK(dyn_sim_pending(&s, big, 1, 7, 1, &dh) == 1 && dh && s.cool == 0 && s.streak == 3, "probe frame 7: cool 0, refresh hashes a baseline");
+        CHECK(dyn_sim_pending(&s, big, 1, 7, 1, &dh) == 1 && dh && s.cool == 0, "probe frame repeated: still probe, still hashes");
+        CHECK(dyn_sim_pending(&s, big, 1, 8, 1, &dh) == 1 && dh && s.streak == 4 && s.cool == 8 && s.last == 8, "change after probe: streak 4 arms 8");
+        for (uint64_t f = 9; f <= 15; f++) {   // 7 frames: cool 8 -> 1, all skipping
+            CHECK(dyn_sim_pending(&s, big, 1, f, 1, &dh) == 1 && !dh, "cooling (8) frame %llu skips", (unsigned long long)f);
+        }
+        CHECK(s.cool == 1, "cooldown 8 down to 1 after frames 9..15 (cool %d)", s.cool);
+        CHECK(dyn_sim_pending(&s, big, 1, 16, 1, &dh) == 1 && dh && s.cool == 0, "probe after cooldown 8");
+        CHECK(dyn_sim_pending(&s, big, 1, 17, 1, &dh) == 1 && dh && s.streak == 5 && s.cool == 16 && s.last == 17, "change after probe: streak 5 arms 16");
+        for (uint64_t f = 18; f <= 32; f++) dyn_sim_pending(&s, big, 1, f, 1, &dh);
+        CHECK(s.cool == 1, "cooldown 16 down to 1 after frames 18..32 (cool %d)", s.cool);
+        CHECK(dyn_sim_pending(&s, big, 1, 33, 1, &dh) == 1 && dh && s.cool == 0, "probe after cooldown 16");
+        CHECK(dyn_sim_pending(&s, big, 1, 34, 1, &dh) == 1 && dh && s.streak == 6 && s.cool == 32 && s.last == 34, "change after probe: streak 6 arms 32 (cap)");
+        for (uint64_t f = 35; f <= 65; f++) dyn_sim_pending(&s, big, 1, f, 0, &dh);   // stable bytes still copy while cooling
+        CHECK(s.cool == 1 && s.streak == 6, "cooldown 32 down to 1 after frames 35..65 (cool %d streak %d)", s.cool, s.streak);
+        CHECK(dyn_sim_pending(&s, big, 1, 66, 0, &dh) == 1 && dh && s.streak == 6 && s.cool == 0, "probe after cooldown 32 re-baselines");
+        CHECK(dyn_sim_pending(&s, big, 1, 67, 0, &dh) == 0 && dh && s.streak == 0 && s.cool == 0, "match after probe: streak/cool reset, copy skipped");
+        CHECK(dyn_sim_pending(&s, big, 1, 68, 0, &dh) == 0 && dh && s.streak == 0 && s.cool == 0, "still matching: hash-checks skip");
+    }
+    {   // mid-streak match resets before any cooldown; small buffers with the sim never arm one
+        dyn_sim s = {0, 0, 0}; int dh = 0;
+        dyn_sim_pending(&s, 1ull << 20, 1, 1, 1, &dh);
+        dyn_sim_pending(&s, 1ull << 20, 1, 2, 1, &dh);
+        CHECK(s.streak == 2 && s.cool == 0, "two changes: streak 2");
+        CHECK(dyn_sim_pending(&s, 1ull << 20, 1, 3, 0, &dh) == 0 && s.streak == 0 && s.cool == 0, "match at streak 2 resets to 0");
+        dyn_sim small = {0, 0, 0};
+        for (uint64_t f = 1; f <= 6; f++) dyn_sim_pending(&small, 65536, 1, f, 1, &dh);
+        CHECK(small.streak == 0 && small.cool == 0, "64 KiB buffer changing every frame never cools down");
+        dyn_sim off = {0, 0, 0};
+        for (uint64_t f = 1; f <= 6; f++) dyn_sim_pending(&off, 1ull << 20, 0, f, 1, &dh);
+        CHECK(off.streak == 0 && off.cool == 0, "adapt off: streak never arms (hash every frame)");
     }
     printf("t_android_tbuf_hash: %d failures\n", fails);
     return fails != 0;
