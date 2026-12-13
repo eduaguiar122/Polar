@@ -127,7 +127,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // A global load GlobalToStorage served is a copy that keeps the load's storage kind, of its helper's result (or of 0 where it dropped the load): Copy.GlobalMemory(Call)
         private static bool IsLoaded(Operand leaf) => leaf.AsgOp is Operation op && (op.Inst is Instruction.Load or Instruction.Call || (op.Inst == Instruction.Copy && op.StorageKind != StorageKind.None));
 
-        private static bool IsPooled(TextureOperation texOp) => !texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;   // as GenerateBindlessAccess
+        private static bool IsPooled(TextureOperation texOp) => texOp.Inst.IsImage() || (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;   // as GenerateBindlessAccess
 
         private static TableHandle TryTableHandle(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp, LinkedListNode<INode> node, bool deferSeveral)
         {
@@ -402,11 +402,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             Operand bindlessHandle = texOp.GetSource(0);
 
-            // nxnative: a sampled texture other than a buffer texture is indexed in the game's whole texture and sampler pools (the replay binds them by ID: dmsh_build.py pool_arrays,
-            // nvn_mtl.m pool_gpu), so its arrays take the pool lengths. Buffer textures and images keep arrays of NvnSlotArrayLength, which the replay binds slot by slot (tex_dyn_slots),
-            // except image atomics: their handle may come from a descriptor table in guest memory, whose pool ID a 32-slot array cannot name, so they take the pool length too
-            // (the Vulkan replay binds them from the pool set's image table by ID, KIND_IMG_POOL)
-            bool pooled = texOp.Inst == Instruction.ImageAtomic || (!texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer);
+            // nxnative: a sampled texture other than a buffer texture indexes the game's whole texture and sampler pools (dmsh_build.py pool_arrays, nvn_mtl.m pool_gpu), and any
+            // image (2D, 3D, array, cube, 1D or buffer image, whether its handle comes from c2, a uniform buffer, memory or arithmetic) indexes the image pool by ID
+            // (the Vulkan replay binds them from the pool set's image/texel table by ID, KIND_IMG_POOL). Only sampled buffer textures keep arrays of NvnSlotArrayLength,
+            // which the replay binds slot by slot (tex_dyn_slots)
+            bool pooled = IsPooled(texOp);
 
             // nxnative: a pooled read takes its handle from any source. Its texture ID indexes the pool as the GPU's does, so where the handle comes from does not matter; a handle the
             // shader computes (RE Engine: a heap index from game memory or a uniform buffer, clamped to its range and ORed with a sampler ID) was deleted and read 0 before.
