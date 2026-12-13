@@ -1,18 +1,23 @@
 // The buffer textures' sampled-image copies' (vka_tbuf.c timg) budget and eviction choice, free of Vulkan so the
 // Linux unit test (dm/host/tests/t_android_tbuf_budget.c) can check it. A soft byte budget, not a hard cap on making
 // one: a working set larger than the budget stays (evicting it would re-copy it every frame), and the hard ceiling
-// is the NIMG slot count in vka_tbuf.c. Eviction is least recently used first and never takes an entry used in the
-// current or the previous frame unless the caller allows the working set (the hard slot-exhaustion fallback).
+// is the NIMG slot count in vka_tbuf.c. Eviction is least recently used first and never takes an entry used
+// within the last VKTB_MIN_AGE frames unless the caller allows the working set (the hard slot-exhaustion fallback).
 #ifndef VKA_TBUF_BUDGET_H
 #define VKA_TBUF_BUDGET_H
 #include <stdint.h>
 
 #define VKTB_MIB (1ull << 20)
 #define VKTB_8GB (8704ULL << 20)   // the 8 GB class (<= 8.5 GiB), as vka_texlimit.h's VKTL_8GB
-enum { VKTB_MIN_AGE = 2 };         // entries used within this many frames are the working set: cur_frame - last < 2
-// The soft budget for the cached timg copies: 192 MiB on the 8 GB class, 384 MiB above it (0 = unknown: the larger)
+#define VKTB_6GB (6144ULL << 20)   // the low-RAM boundary below the 8 GB class
+enum { VKTB_MIN_AGE = 3 };         // entries used within this many frames are the working set: cur_frame - last < 3
+// The soft budget for the cached timg copies: 192 MiB at or below the 6 GB class (low-RAM devices unchanged),
+// 256 MiB on the 8 GB class (the working set it was measured at ~196 MiB thrashed at 192: evict-and-recopy
+// entries used every 2-3 frames), 384 MiB above it (0 = unknown: the larger)
 static inline uint64_t vktb_budget_bytes(uint64_t mem_total) {
-    return mem_total && mem_total <= VKTB_8GB ? 192ULL << 20 : 384ULL << 20;
+    if (!mem_total) return 384ULL << 20;
+    if (mem_total <= VKTB_6GB) return 192ULL << 20;
+    return mem_total <= VKTB_8GB ? 256ULL << 20 : 384ULL << 20;
 }
 // The best victim among n entries (lasts[i] = the frame each was last copied/used, 0 = never: evicted first;
 // bytes[i] = its allocation, 0 = an empty slot, skipped), or -1 when none may go. Without allow_ws the working set

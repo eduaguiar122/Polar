@@ -1,15 +1,24 @@
 // Streaming hash for buffer-texture contents (vka_tbuf.c, via vka_tex_gw_hash in vka_tex.c):
-// the same 64-bit mix tbuf_hash() used on a contiguous buffer, computed over arbitrary chunk
-// splits so buffers past the old 64 KiB cap hash without a whole-buffer copy. Plain C, no
-// Vulkan: dm/host/tests/t_android_tbuf_hash.c checks chunked == one-shot.
+// four parallel mix lanes (vktb_hash_oneshot4's algorithm) computed over arbitrary chunk splits
+// so buffers past the old 64 KiB cap hash without a whole-buffer copy. Plain C, no Vulkan:
+// dm/host/tests/t_android_tbuf_hash.c checks chunked == one-shot == oneshot4 bit-for-bit.
 #pragma once
 #include <stdint.h>
 #include <string.h>
 
+// Four independent accumulators over 32-byte strides (the same lanes and fold as
+// vktb_hash_oneshot4 below, so arbitrary chunking through update() is bit-identical to
+// vktb_hash_oneshot): the multiply-rotate latency of the mix chain is hidden by ILP instead of
+// chaining per 8-byte word (~3-4x the serial mixer's throughput on ARM64). Runtime-only values
+// (compared in-process, never persisted), so replacing the pre-Batch-3 serial mixer is safe.
+// The tail holds the current incomplete 32-byte block; finish() folds a <32-byte remainder
+// through lane 0 in order (whole words, then one zero-padded partial word), exactly as the
+// one-shot remainder does.
 typedef struct {
-    uint64_t h;        // mix state over whole 8-byte words so far
-    uint8_t tail[8];   // bytes of the current incomplete word
-    uint32_t tailn;    // 0..7
+    uint64_t h[4];       // one mix state per lane (words 0,1,2,3 mod 4 of each 32-byte block)
+    uint8_t tail[32];    // bytes of the current incomplete 32-byte block
+    uint32_t tlen;       // 0..31
+    uint64_t total;      // stream length the seeds were made from (kept for debugging)
 } vktb_hash_st;
 
 static inline uint64_t vktb_hash_mix_word(uint64_t h, uint64_t w) {
@@ -18,50 +27,85 @@ static inline uint64_t vktb_hash_mix_word(uint64_t h, uint64_t w) {
 }
 
 static inline void vktb_hash_init(vktb_hash_st *st, uint64_t total_bytes) {
-    st->h = 0x9e3779b97f4a7c15ull ^ total_bytes;
-    st->tailn = 0;
+    st->h[0] = 0x9e3779b97f4a7c15ull ^ total_bytes;
+    st->h[1] = 0xc2b2ae3d27d4eb4full ^ (total_bytes << 1) ^ 0x165667919e3779f9ull;
+    st->h[2] = 0x85ebca77c2b2ae63ull ^ (total_bytes << 2) ^ 0x27d4eb2f165667c5ull;
+    st->h[3] = 0xbf58476d1ce4e5b9ull ^ (total_bytes << 3) ^ 0x9fb21c651e98df25ull;
+    st->tlen = 0;
+    st->total = total_bytes;
+}
+
+static inline void vktb_hash_block(vktb_hash_st *st, const uint8_t *c) {
+    uint64_t w0, w1, w2, w3;
+    memcpy(&w0, c, 8);
+    memcpy(&w1, c + 8, 8);
+    memcpy(&w2, c + 16, 8);
+    memcpy(&w3, c + 24, 8);
+    st->h[0] = vktb_hash_mix_word(st->h[0], w0);
+    st->h[1] = vktb_hash_mix_word(st->h[1], w1);
+    st->h[2] = vktb_hash_mix_word(st->h[2], w2);
+    st->h[3] = vktb_hash_mix_word(st->h[3], w3);
 }
 
 static inline void vktb_hash_update(vktb_hash_st *st, const void *p, size_t n) {
     const uint8_t *c = (const uint8_t *)p;
-    if (st->tailn) {   // top up the pending partial word first (only when one is pending)
-        uint32_t take = 8u - st->tailn;
+    if (st->tlen) {   // top up the pending partial block first (only when one is pending)
+        uint32_t take = 32u - st->tlen;
         if (take > n) take = (uint32_t)n;
-        memcpy(st->tail + st->tailn, c, take);
-        st->tailn += take;
+        memcpy(st->tail + st->tlen, c, take);
+        st->tlen += take;
         c += take;
         n -= take;
-        if (st->tailn == 8) {
-            uint64_t w;
-            memcpy(&w, st->tail, 8);
-            st->h = vktb_hash_mix_word(st->h, w);
-            st->tailn = 0;
+        if (st->tlen == 32) {
+            vktb_hash_block(st, st->tail);
+            st->tlen = 0;
         }
-        if (st->tailn) return;   // the whole update went into the tail
+        if (st->tlen) return;   // the whole update went into the tail
     }
-    uint64_t h = st->h;
-    while (n >= 8) {
-        uint64_t w;
-        memcpy(&w, c, 8);
-        h = vktb_hash_mix_word(h, w);
-        c += 8;
-        n -= 8;
+    uint64_t h0 = st->h[0], h1 = st->h[1], h2 = st->h[2], h3 = st->h[3];   // lanes in locals for the bulk loop: st is reachable through c's aliasing, so member loads/stores per block would defeat the ILP this hash exists for
+    while (n >= 32) {
+        uint64_t w0, w1, w2, w3;
+        memcpy(&w0, c, 8);
+        memcpy(&w1, c + 8, 8);
+        memcpy(&w2, c + 16, 8);
+        memcpy(&w3, c + 24, 8);
+        h0 = vktb_hash_mix_word(h0, w0);
+        h1 = vktb_hash_mix_word(h1, w1);
+        h2 = vktb_hash_mix_word(h2, w2);
+        h3 = vktb_hash_mix_word(h3, w3);
+        c += 32;
+        n -= 32;
     }
-    st->h = h;
+    st->h[0] = h0; st->h[1] = h1; st->h[2] = h2; st->h[3] = h3;
     if (n) {
         memcpy(st->tail, c, n);
-        st->tailn = (uint32_t)n;
+        st->tlen = (uint32_t)n;
     }
 }
 
 static inline uint64_t vktb_hash_finish(vktb_hash_st *st) {
-    if (st->tailn) {
-        uint64_t w = 0;
-        memcpy(&w, st->tail, st->tailn);   // the rest of the word reads as zero, as in the one-shot loop
-        st->h = vktb_hash_mix_word(st->h, w);
-        st->tailn = 0;
+    const uint8_t *c = st->tail;
+    size_t n = st->tlen;
+    while (n >= 8) {   // the <32-byte remainder, folded through lane 0 in order
+        uint64_t w;
+        memcpy(&w, c, 8);
+        st->h[0] = vktb_hash_mix_word(st->h[0], w);
+        c += 8;
+        n -= 8;
     }
-    return st->h;
+    if (n) {
+        uint64_t w = 0;
+        memcpy(&w, c, n);   // the rest of the word reads as zero, as in the one-shot loop
+        st->h[0] = vktb_hash_mix_word(st->h[0], w);
+    }
+    st->tlen = 0;
+    uint64_t h = vktb_hash_mix_word(st->h[0], st->h[1] ^ 0xa0761d6478bd642full);
+    h = vktb_hash_mix_word(h, st->h[2] ^ 0xe7037ed1a0b428dbull);
+    h = vktb_hash_mix_word(h, st->h[3] ^ 0x8ebc6af09c88c6e3ull);
+    h ^= h >> 29;   // final avalanche (murmur3-style), so every lane's bits reach every output bit
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 32;
+    return h;
 }
 
 static inline uint64_t vktb_hash_oneshot(const void *p, size_t n) {
@@ -75,7 +119,8 @@ static inline uint64_t vktb_hash_oneshot(const void *p, size_t n) {
 // multiply-rotate latency of vktb_hash_mix_word is hidden by ILP instead of chaining per 8-byte word
 // (the single-accumulator chain measured ~1 B/cycle on ARM64 — hashing 5 MB/frame cost more CPU than
 // the upload it skipped). Runtime-only value (stored and compared in the same process, never
-// persisted), so its mixer need not match vktb_hash_oneshot. Distinct seeds per lane, length folded
+// persisted). It is the same algorithm as the streaming hash above (identical seeds, lanes and
+// fold), kept as its own entry point for the gw_hash callers. Distinct seeds per lane, length folded
 // into every seed and again in the final avalanche: a flipped bit in any word changes its lane, and
 // the fold propagates it to the result.
 static inline uint64_t vktb_hash_oneshot4(const void *p, size_t n) {
