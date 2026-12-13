@@ -1,5 +1,5 @@
 // Unreal console variables found by their registered names: the texture streaming pool (ue_texture_pool / DM_UE_TEXTURE_POOL) and general UE4/UE5 renderer performance overrides
-// (DM_UE_PERF=1|2 presets and DM_UE_CVARS="name=val,...").
+// (DM_UE_PERF=1|2|3 presets and DM_UE_CVARS="name=val,...").
 // The rewriter finds each TAutoConsoleVariable the host may write in main (dm/tools/ue_cvar.py: its static constructor's registration, in any Unreal 4 / 5 build) and names it in main's
 // fixups (UE_CVAR:<name>); the object holds at +0x10 the pointer to the variable's value, the game thread's copy, then the render thread's. Called on every present (hle_nvn.c)
 #include "hle.h"
@@ -19,7 +19,7 @@ static uint8_t *main_base(void) {
     return NULL;
 }
 
-// General UE4/UE5 direct-renderer CVar overrides: DM_UE_PERF=1 (balanced / less heat) or =2 (performance), plus DM_UE_CVARS="name=val,..." (overrides preset or works standalone).
+// General UE4/UE5 direct-renderer CVar overrides: DM_UE_PERF=1 (balanced / less heat), =2 (performance) or =3 (extreme: a PC "potato" Engine.ini's values, see the preset below), plus DM_UE_CVARS="name=val,..." (overrides preset or works standalone).
 enum { UE_I32 = 0, UE_F32 = 1 };
 typedef struct { const char *name; uint8_t kind; float lo, hi; } ue_spec_t;
 static const ue_spec_t k_ue_specs[] = {
@@ -28,7 +28,7 @@ static const ue_spec_t k_ue_specs[] = {
     { "r.DynamicRes.MinScreenPercentage",   UE_F32, 25.0f,  200.0f },
     { "r.DynamicRes.MaxScreenPercentage",   UE_F32, 25.0f,  200.0f },
     { "r.ShadowQuality",                    UE_I32,  0.0f,    5.0f },
-    { "r.Shadow.MaxResolution",             UE_I32, 64.0f, 4096.0f },
+    { "r.Shadow.MaxResolution",             UE_I32, 0.0f, 4096.0f },
     { "r.Shadow.CSM.MaxCascades",           UE_I32,  0.0f,    8.0f },
     { "r.Shadow.DistanceScale",             UE_F32,  0.0f,    4.0f },
     { "r.AmbientOcclusionLevels",           UE_I32,  0.0f,    3.0f },
@@ -40,6 +40,53 @@ static const ue_spec_t k_ue_specs[] = {
     { "r.ViewDistanceScale",                UE_F32,  0.1f,    4.0f },
     { "foliage.LODDistanceScale",           UE_F32,  0.1f,    4.0f },
     { "r.StaticMeshLODDistanceScale",       UE_F32,  0.1f,    4.0f },
+    // the DM_UE_PERF=3 extremes (ue_cvar.py NAMES): kinds are the variables' UE
+    // types where known; a variable written 0 by the preset reads the same bits
+    // either way, so its kind only shapes the log text and the accepted range
+    { "r.SecondaryScreenPercentage.GameViewport", UE_F32, 25.0f, 200.0f },
+    { "r.Upscale.Quality",                  UE_I32,  0.0f,    6.0f },
+    { "r.PostProcessAAQuality",             UE_I32,  0.0f,    6.0f },
+    { "r.LensFlareQuality",                 UE_I32,  0.0f,    6.0f },
+    { "r.FastBlurThreshold",                UE_F32,  0.0f,   10.0f },
+    { "r.EyeAdaptationQuality",             UE_I32,  0.0f,    6.0f },
+    { "r.SceneColorFringeQuality",          UE_I32,  0.0f,    6.0f },
+    { "r.Tonemapper.Quality",               UE_I32,  0.0f,    6.0f },
+    { "r.TonemapperGamma",                  UE_F32,  0.1f,    5.0f },
+    { "r.Tonemapper.GrainQuantization",     UE_F32,  0.0f,    1.0f },
+    { "r.AmbientOcclusionRadiusScale",      UE_F32,  0.0f,    4.0f },
+    { "r.SSR.Quality",                      UE_I32,  0.0f,    6.0f },
+    { "r.SSS.Scale",                        UE_F32,  0.0f,    4.0f },
+    { "r.SSS.SampleSet",                    UE_I32,  0.0f,    6.0f },
+    { "r.SSS.Filter",                       UE_I32,  0.0f,    6.0f },
+    { "r.SeparateTranslucency",             UE_I32,  0.0f,    1.0f },
+    { "r.RefractionQuality",                UE_I32,  0.0f,    6.0f },
+    { "r.ReflectionEnvironment",            UE_I32,  0.0f,    6.0f },
+    { "r.DoTiledReflections",               UE_I32,  0.0f,    1.0f },
+    { "r.Water.SingleLayer.Reflection",     UE_I32,  0.0f,    1.0f },
+    { "r.LightFunctionQuality",             UE_I32,  0.0f,    6.0f },
+    { "r.ParticleLightQuality",             UE_I32,  0.0f,    6.0f },
+    { "r.EmitterSpawnRateScale",            UE_F32,  0.0f,    5.0f },
+    { "r.DetailMode",                       UE_I32,  0.0f,    6.0f },
+    { "r.MaxAnisotropy",                    UE_I32,  0.0f,   16.0f },
+    { "r.MipMapLODBias",                    UE_F32, -2.0f,    8.0f },
+    { "r.Streaming.MipBias",                UE_F32, -2.0f,    8.0f },
+    { "r.Streaming.Boost",                  UE_F32,  0.0f,    5.0f },
+    { "r.Shadow.MaxCSMResolution",          UE_I32,  0.0f, 4096.0f },
+    { "r.Shadow.CSM.TransitionScale",       UE_F32,  0.0f,    1.0f },
+    { "r.Shadow.FadeExponent",              UE_F32,  0.0f,   10.0f },
+    { "r.Shadow.PreshadowExpand",           UE_F32,  0.0f,    4.0f },
+    { "r.Shadow.Preshadows",                UE_I32,  0.0f,    1.0f },
+    { "r.Shadow.SpotLightTransitionScale",  UE_F32,  0.0f,    1.0f },
+    { "r.Shadow.SpotLightDepthBias",        UE_F32,  0.0f,    2.0f },
+    { "r.Shadow.TexelsPerPixel",            UE_F32,  0.0f,    4.0f },
+    { "r.Shadow.PerObject",                 UE_I32,  0.0f,    1.0f },
+    { "r.Shadow.PerObjectCastDistanceRadiusScale", UE_F32, 0.0f, 4.0f },
+    { "r.ParallelShadows",                  UE_I32,  0.0f,    1.0f },
+    { "r.ContactShadows",                   UE_I32,  0.0f,    1.0f },
+    { "r.CompileShadersForDevelopment",     UE_I32,  0.0f,    1.0f },
+    { "r.UniformBufferPooling",             UE_I32,  0.0f,    1.0f },
+    { "r.RayTracing",                       UE_I32,  0.0f,    2.0f },
+    { "r.AllowStaticLighting",              UE_I32,  0.0f,    1.0f },
 };
 enum { UE_NSPEC = (int)(sizeof k_ue_specs / sizeof *k_ue_specs) };
 
@@ -85,7 +132,7 @@ static void ue_ov_init(void) {
         ue_ov_set("r.AmbientOcclusionLevels", 0, "DM_UE_PERF=1");
         ue_ov_set("r.DepthOfFieldQuality", 0, "DM_UE_PERF=1");
         ue_ov_set("r.MotionBlurQuality", 0, "DM_UE_PERF=1");
-    } else if (perf >= 2) {
+    } else if (perf == 2) {
         ue_ov_set("r.DynamicRes.OperationMode", 0, "DM_UE_PERF=2");
         ue_ov_set("r.ScreenPercentage", 65, "DM_UE_PERF=2");
         ue_ov_set("r.ShadowQuality", 1, "DM_UE_PERF=2");
@@ -99,6 +146,70 @@ static void ue_ov_init(void) {
         ue_ov_set("r.AntiAliasingMethod", 1, "DM_UE_PERF=2");
         ue_ov_set("r.ViewDistanceScale", 0.6, "DM_UE_PERF=2");
         ue_ov_set("foliage.LODDistanceScale", 0.5, "DM_UE_PERF=2");
+    } else if (perf >= 3) {
+        // Extreme: the values a PC potato Engine.ini sets (Persona 3 Reload's,
+        // measured on its Switch 2 build, is the set this was checked against):
+        // half resolution, shadows and post/reflection features off, a quarter
+        // view distance. Deliberately not in it: r.RayTracing (a Switch 2
+        // build's ray-tracing modules have no translator here yet; DM_UE_CVARS
+        // can still try it), r.MipMapLODBias (its CVar type is not settled; the
+        // written float bits would be a huge bias if it is an int) and
+        // r.Streaming.PoolSize (the texture pool above, raise-only with its
+        // own memory judgement). foliage.LODDistanceScale stands in for the
+        // ini's grass.DensityScale, which this main does not register.
+        ue_ov_set("r.DynamicRes.OperationMode", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.ScreenPercentage", 50, "DM_UE_PERF=3");
+        ue_ov_set("r.SecondaryScreenPercentage.GameViewport", 83.33, "DM_UE_PERF=3");
+        ue_ov_set("r.Upscale.Quality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.ShadowQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.MaxResolution", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.MaxCSMResolution", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.CSM.MaxCascades", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.CSM.TransitionScale", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.DistanceScale", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.FadeExponent", 1, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.PreshadowExpand", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.Preshadows", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.SpotLightTransitionScale", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.SpotLightDepthBias", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.TexelsPerPixel", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.PerObject", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Shadow.PerObjectCastDistanceRadiusScale", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.ParallelShadows", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.ContactShadows", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.PostProcessAAQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.LensFlareQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.BloomQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.MotionBlurQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.DepthOfFieldQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.FastBlurThreshold", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.EyeAdaptationQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.SceneColorFringeQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Tonemapper.Quality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.TonemapperGamma", 2, "DM_UE_PERF=3");
+        ue_ov_set("r.Tonemapper.GrainQuantization", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.AmbientOcclusionLevels", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.AmbientOcclusionRadiusScale", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.SSR.Quality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.SSS.Scale", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.SSS.SampleSet", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.SSS.Filter", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.SeparateTranslucency", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.RefractionQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.ReflectionEnvironment", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.DoTiledReflections", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Water.SingleLayer.Reflection", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.LightFunctionQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.ParticleLightQuality", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.EmitterSpawnRateScale", 0.5, "DM_UE_PERF=3");
+        ue_ov_set("r.DetailMode", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.ViewDistanceScale", 0.25, "DM_UE_PERF=3");
+        ue_ov_set("r.MaxAnisotropy", 0, "DM_UE_PERF=3");
+        ue_ov_set("foliage.LODDistanceScale", 0.25, "DM_UE_PERF=3");
+        ue_ov_set("r.Streaming.MipBias", 2, "DM_UE_PERF=3");
+        ue_ov_set("r.Streaming.Boost", 0.1, "DM_UE_PERF=3");
+        ue_ov_set("r.CompileShadersForDevelopment", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.UniformBufferPooling", 1, "DM_UE_PERF=3");
     }
     const char *ce = getenv("DM_UE_CVARS");
     if (ce && *ce) {

@@ -330,7 +330,8 @@
     <string name="game_ue_perf_off">Off (game default)</string>
     <string name="game_ue_perf_balanced">Balanced (less heat)</string>
     <string name="game_ue_perf_performance">Performance (max FPS)</string>
-    <string name="game_ue_perf_explain">Tunes Unreal Engine renderer settings (resolution scale, shadows, AO, post-processing) to cut GPU load and heat. Takes effect on next start; DM_UE_CVARS in Extra environment overrides individual values.</string>
+    <string name="game_ue_perf_extreme">Extreme (potato, max FPS)</string>
+    <string name="game_ue_perf_explain">Tunes Unreal Engine renderer settings (resolution scale, shadows, AO, post-processing) to cut GPU load and heat. Extreme uses the lowest quality values a PC performance config sets and needs the game Prepared again after this update. Takes effect on next start; DM_UE_CVARS in Extra environment overrides individual values.</string>
     <string name="game_dlc">DLC</string>
     <string name="game_dlc_none">None</string>
     <string name="game_dlc_on_of">%1$d of %2$d on</string>

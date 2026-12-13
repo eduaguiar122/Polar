@@ -20,6 +20,28 @@ NAMES = (
     'r.AmbientOcclusionLevels', 'r.BloomQuality', 'r.DepthOfFieldQuality', 'r.MotionBlurQuality',
     'r.AntiAliasingMethod', 'r.Fog',
     'r.ViewDistanceScale', 'foliage.LODDistanceScale', 'r.StaticMeshLODDistanceScale',
+    # the DM_UE_PERF=3 extreme preset (hle_uecvar.c): the renderer variables a PC
+    # "potato" Engine.ini turns down, verified registered in Persona 3 Reload's
+    # Switch 2 main (the first game checked for this set); a game without one
+    # simply gets no fixup for it
+    'r.SecondaryScreenPercentage.GameViewport', 'r.Upscale.Quality',
+    'r.PostProcessAAQuality', 'r.LensFlareQuality', 'r.FastBlurThreshold',
+    'r.EyeAdaptationQuality', 'r.SceneColorFringeQuality',
+    'r.Tonemapper.Quality', 'r.TonemapperGamma', 'r.Tonemapper.GrainQuantization',
+    'r.AmbientOcclusionRadiusScale', 'r.SSR.Quality',
+    'r.SSS.Scale', 'r.SSS.SampleSet', 'r.SSS.Filter',
+    'r.SeparateTranslucency', 'r.RefractionQuality', 'r.ReflectionEnvironment',
+    'r.DoTiledReflections', 'r.Water.SingleLayer.Reflection',
+    'r.LightFunctionQuality', 'r.ParticleLightQuality', 'r.EmitterSpawnRateScale',
+    'r.DetailMode', 'r.MaxAnisotropy', 'r.MipMapLODBias',
+    'r.Streaming.MipBias', 'r.Streaming.Boost',
+    'r.Shadow.MaxCSMResolution', 'r.Shadow.CSM.TransitionScale', 'r.Shadow.FadeExponent',
+    'r.Shadow.PreshadowExpand', 'r.Shadow.Preshadows',
+    'r.Shadow.SpotLightTransitionScale', 'r.Shadow.SpotLightDepthBias',
+    'r.Shadow.TexelsPerPixel', 'r.Shadow.PerObject', 'r.Shadow.PerObjectCastDistanceRadiusScale',
+    'r.ParallelShadows', 'r.ContactShadows',
+    'r.CompileShadersForDevelopment', 'r.UniformBufferPooling',
+    'r.RayTracing', 'r.AllowStaticLighting',
 )
 RET = 0xD65F03C0
 

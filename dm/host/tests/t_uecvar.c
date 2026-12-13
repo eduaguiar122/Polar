@@ -45,6 +45,34 @@ static void check(int which) {
         sp_vals[0] = 100.0f; dm_ue_cvar_tick(); assert(sp_vals[0] == 70.0f && writes == 5);
         munmap(base, SIZE); return;
     }
+    if (which == 4) {   // DM_UE_PERF=3 (extreme): ScreenPercentage 50, shadows off (MaxResolution 0 included), a float and a scale variable
+        uint64_t obj_sp = 0x20600, obj_sh = 0x20640, obj_gm = 0x20680, obj_vd = 0x206c0, obj_mr = 0x20700;
+        cvar("r.ScreenPercentage", obj_sp);
+        cvar("r.ShadowQuality", obj_sh);
+        cvar("r.TonemapperGamma", obj_gm);
+        cvar("r.ViewDistanceScale", obj_vd);
+        cvar("r.Shadow.MaxResolution", obj_mr);
+        float sp_vals[2] = {100.0f, 100.0f}, gm_vals[2] = {2.2f, 2.2f}, vd_vals[2] = {1.0f, 1.0f};
+        int32_t sh_vals[2] = {3, 3}, mr_vals[2] = {1024, 1024};
+        *(uintptr_t *)(base + obj_sp + 0x10) = (uintptr_t)sp_vals;
+        *(uintptr_t *)(base + obj_sh + 0x10) = (uintptr_t)sh_vals;
+        *(uintptr_t *)(base + obj_gm + 0x10) = (uintptr_t)gm_vals;
+        *(uintptr_t *)(base + obj_vd + 0x10) = (uintptr_t)vd_vals;
+        *(uintptr_t *)(base + obj_mr + 0x10) = (uintptr_t)mr_vals;
+        setenv("DM_UE_TEXTURE_POOL", "0", 1);
+        setenv("DM_UE_PERF", "3", 1);
+        unsetenv("DM_UE_CVARS");
+        dm_ue_cvar_tick();
+        assert(sp_vals[0] == 50.0f && sp_vals[1] == 50.0f);
+        assert(sh_vals[0] == 0 && sh_vals[1] == 0);
+        assert(gm_vals[0] == 2.0f && gm_vals[1] == 2.0f);
+        assert(vd_vals[0] == 0.25f && vd_vals[1] == 0.25f);
+        assert(mr_vals[0] == 0 && mr_vals[1] == 0);
+        assert(writes == 10);
+        dm_ue_cvar_tick(); assert(writes == 10);                        // idempotent
+        mr_vals[0] = 1024; dm_ue_cvar_tick(); assert(writes == 11);     // the game set its own again
+        munmap(base, SIZE); return;
+    }
     assert(dm_ue_cvar("r.Streaming.PoolSize") == obj && dm_ue_cvar("t.MaxFPS") == 0x20100);
     assert(!dm_ue_cvar("r.Streaming.LimitPoolSizeToVRAM"));            // not named
     dm_ue_cvar_tick(); assert(vals[0] == 1000 && vals[1] == 1000 && writes == 2);
@@ -56,7 +84,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the one-time lookup with fresh state
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

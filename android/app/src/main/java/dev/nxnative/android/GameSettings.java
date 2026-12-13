@@ -901,11 +901,11 @@ final class GameSettings {
     }
 
     private static String uePerfLabel(int mode) {
-        return mode == 1 ? Tx.s(R.string.game_ue_perf_balanced) : mode == 2 ? Tx.s(R.string.game_ue_perf_performance) : Tx.s(R.string.game_ue_perf_off);
+        return mode == 1 ? Tx.s(R.string.game_ue_perf_balanced) : mode == 2 ? Tx.s(R.string.game_ue_perf_performance) : mode == 3 ? Tx.s(R.string.game_ue_perf_extreme) : Tx.s(R.string.game_ue_perf_off);
     }
 
     private static void uePerf(MainActivity a, Game g, Runnable done) {
-        String[] labels = {Tx.s(R.string.game_ue_perf_off), Tx.s(R.string.game_ue_perf_balanced), Tx.s(R.string.game_ue_perf_performance)};
+        String[] labels = {Tx.s(R.string.game_ue_perf_off), Tx.s(R.string.game_ue_perf_balanced), Tx.s(R.string.game_ue_perf_performance), Tx.s(R.string.game_ue_perf_extreme)};
         int cur = Prefs.uePerf(a, g.titleId);
         LinearLayout box = new LinearLayout(a);
         box.setOrientation(LinearLayout.VERTICAL);
