@@ -4936,8 +4936,8 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         if (narrow) {
             for (unsigned bi = 0; bi < sh[5]->e->bind_count; bi++) {
                 uint8_t bk = sh[5]->b[bi].kind;
-                if (bk == DMSH_VK_KIND_SBUF || bk == DMSH_VK_KIND_GMEM || bk == DMSH_VK_KIND_GMEM_LOG || bk == DMSH_VK_KIND_UBO_PTR || bk == DMSH_VK_KIND_UNKNOWN) { narrow = 0; break; }
-                if ((bk == DMSH_VK_KIND_CBUF || bk == DMSH_VK_KIND_DRVCB) && sh[5]->b[bi].reg < 16) ubo_mask |= (uint16_t)(1u << sh[5]->b[bi].reg);
+                if (bk == DMSH_VK_KIND_SBUF || bk == DMSH_VK_KIND_SBUF_UBO || bk == DMSH_VK_KIND_GMEM_MAP || bk == DMSH_VK_KIND_GMEM_LOG || bk == DMSH_VK_KIND_UNKNOWN) { narrow = 0; break; }
+                if ((bk == DMSH_VK_KIND_CBUF || bk == DMSH_VK_KIND_DRVCB || bk == DMSH_VK_KIND_UBO_PTR) && sh[5]->b[bi].reg < 16) ubo_mask |= (uint16_t)(1u << sh[5]->b[bi].reg);
             }
         }
         if (narrow && ubo_mask) {
