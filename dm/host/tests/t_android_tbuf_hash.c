@@ -94,6 +94,35 @@ int main(void) {
     CHECK(vktb_can_skip_refresh(0, 0, 0, 1, 1, 4096ull << 10, 4096ull << 10, 1), "at cap");
     CHECK(!vktb_can_skip_refresh(0, 0, 0, 1, 1, (4096ull << 10) + 1, 4096ull << 10, 1), "over cap");
     CHECK(!vktb_can_skip_refresh(0, 0, 0, 1, 1, 100, 0, 1), "cap 0 = hashing off");
+    // vktb_hash_oneshot4 (the gw_hash Tier 2 mixer, vka_tex.c): deterministic, non-zero, and sensitive
+    // to any single-bit flip at the start, middle and end of every size (each lane must reach the
+    // fold); shifted slices of the same buffer hash distinctly (no length-only degeneracy). The mixer
+    // is runtime-only (stored and compared in-process), so no reference equality with oneshot is owed.
+    {
+        const size_t sizes4[] = {0, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 127, 4096, 65537, 262144};
+        for (size_t si = 0; si < sizeof sizes4 / sizeof *sizes4; si++) {
+            size_t n = sizes4[si];
+            uint64_t h = vktb_hash_oneshot4(buf, n);
+            CHECK(h == vktb_hash_oneshot4(buf, n), "oneshot4 deterministic n=%zu", n);
+            CHECK(h != 0, "oneshot4 non-zero n=%zu", n);
+            if (!n) continue;
+            const size_t poss[] = {0, n / 2, n - 1};
+            for (size_t pi = 0; pi < 3; pi++) {
+                uint8_t save = buf[poss[pi]];
+                buf[poss[pi]] ^= 0x01u;
+                CHECK(vktb_hash_oneshot4(buf, n) != h, "oneshot4 bit flip n=%zu pos=%zu", n, poss[pi]);
+                buf[poss[pi]] = (uint8_t)(save ^ 0x80u);
+                CHECK(vktb_hash_oneshot4(buf, n) != h, "oneshot4 high-bit flip n=%zu pos=%zu", n, poss[pi]);
+                buf[poss[pi]] = save;
+            }
+            if (n >= 4096) {
+                CHECK(vktb_hash_oneshot4(buf, n) != vktb_hash_oneshot4(buf + 1, n - 1), "oneshot4 shifted slice n=%zu", n);
+                CHECK(vktb_hash_oneshot4(buf, n) != vktb_hash_oneshot4(buf + 4096, n - 4096), "oneshot4 far slice n=%zu", n);
+            }
+        }
+        CHECK(vktb_hash_oneshot4(buf, 64) != vktb_hash_oneshot4(buf, 65), "oneshot4 length sensitivity");
+        CHECK(vktb_hash_oneshot4(buf, 33) != vktb_hash_oneshot4(buf + 32, 33), "oneshot4 lane-content sensitivity");
+    }
     printf("t_android_tbuf_hash: %d failures\n", fails);
     return fails != 0;
 }

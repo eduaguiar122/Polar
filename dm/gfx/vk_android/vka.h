@@ -278,6 +278,7 @@ int vka_addr(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, VkDe
 int vka_read(uint64_t addr, void *out, size_t len);   // 1 = [addr, addr + len) lies in placed physical memory (resolving virtual pool aliases) and was copied to out
 uint64_t vka_canon(uint64_t addr);                    // resolves a mapped virtual pool address to its physical guest address, else returns addr
 int vka_mem_release(uintptr_t lo, uintptr_t hi);    // the host gives [lo, hi) back: segments there are given back first; 0 = the host releases the range itself
+void vka_mem_unplace_drain(void);   // wait until every queued async give-back (DM_VK_UNPLACE_ASYNC) has finished: before the host unmaps a range a pool was finalized over (vka_selftest.c)
 uint64_t vka_addr_run_ex(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off, int *is_vmap);   // vka_addr_run, and *is_vmap = 1 when addr lies in a virtual-pool mapping (vka_canon(addr) != addr), else 0 (is_vmap may be NULL)
 uint64_t vka_addr_run(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // bytes from addr (at most len) in the segment that holds addr, 0 = none
 int vka_addr_next(uint64_t cur, uint64_t end, uint64_t *run_lo, uint64_t *run_len, VkBuffer *buf, VkDeviceSize *off);   // next placed (physical or virtual-aliased) run in [cur, end); 0 = none
@@ -336,7 +337,7 @@ typedef struct vka_img {
     uint64_t wb_fence;       // the fence of the submission that holds the last copy of its GPU content back into its storage (vka_tex_writeback; 0: none): vka_wbfollow.h
     int wbf_waiting;         // the prepare's last scan found it waiting for that copy-back; a scan that only runs for waiting images visits just these (wbf_visit)
     int wt;                  // the game writes it through WriteTexels (vka_tex.c mtl_tex_write_region): never tracked again
-    uint64_t edge_h[2]; int edged;
+    uint64_t edge_h[2]; int edged; uintptr_t edge_blk;   // the dirty block size the edge hashes were taken under (nvn_dirty_block_bytes at capture; 0/page before blocks): edged only counts at the same block size (vka_tex.c)
     uint64_t hash;           // DM_VK_NANSCAN: a hash of the storage at the last upload (vka_tex_id_check)
     uint64_t gw_seen; int from_mem; uint64_t head, up_fence; uint8_t *snap;   // head, up_fence: DM_VK_NANSCAN's storage watch   // the newest GPU write into guest memory its last upload included (vka_tex.c gw_t); content from guest storage (ST_TRACK / ST_FILL)
     uint64_t gw_hash; uint8_t gw_hash_ok;   // DM_VK_GW_UNCHANGED_SKIP: hash of the storage bytes at the last upload (vka_tex.c upload_tracked/upload_fill); 0 = none stored (sparse, or none uploaded yet)

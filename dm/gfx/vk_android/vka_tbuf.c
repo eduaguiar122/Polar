@@ -290,6 +290,14 @@ static _Atomic int g_tbuf_live_n;
 uint64_t vka_tbuf_bytes(int *n) { if (n) *n = atomic_load_explicit(&g_tbuf_live_n, memory_order_relaxed); return atomic_load_explicit(&g_tbuf_live_bytes, memory_order_relaxed); }
 static uint64_t g_tb_phys_alias, g_tb_last_fr;
 static uint64_t g_tb_copied, g_tb_skip_clean, g_tb_skip_dirty, g_tb_fast_reject, g_tb_stat_fr;   // refresh/skip accounting (300-frame VLOG in vka_tbuf_pending)
+// Per-reason copy triggers at vka_tbuf_pending's `return 1` exits (Batch 2 diagnostics for Batch 3,
+// zero behavior change; relaxed plain increments on the same cold paths as the counters above):
+// no_timg (no cached copy yet), hash_off_or_zero (!hash_ok, incl. never-laid and dirty-with-hashing-off),
+// over_cap (bytes > DM_VK_TBUF_HASH_MAX_KB), dirty_inflight (dirty && done < dirty_fence),
+// gw_unhashable (vka_tex_gw_hash rc==0: a pending opaque write refuses the hash),
+// hash_mismatch (rc==1 && h != old_hash, plus a matched hash that lost the recheck race at the relock),
+// sparse_dirty (a sparse timg's pages were CPU-written since its copy).
+static uint64_t g_tb_no_timg, g_tb_hash_off, g_tb_over_cap, g_tb_dirty_inflight, g_tb_gw_unhashable, g_tb_hash_mismatch, g_tb_sparse_dirty;
 static void tbuf_sparse_diag_locked(void) {
     static int on = -1; if (on < 0) on = VKA_ENV("DM_VK_VPOOL_DIAG", 0) != 0;
     if (!on || !atomic_load_explicit(&g_nsparse, memory_order_relaxed)) return;
@@ -566,8 +574,9 @@ int vka_tbuf_pending(int id, uint8_t dim) {
     uint64_t fr = vka_frame() + 1, wgen = atomic_load_explicit(&g_twrote_gen, memory_order_acquire);   // (+1: never 0, so frame 0 copies are distinguished from uncopied)
     if (fr >= g_tb_stat_fr + 300) {   // the refresh/skip accounting, every 300 frames
         g_tb_stat_fr = fr;
-        if (g_tb_copied | g_tb_skip_clean | g_tb_skip_dirty | g_tb_fast_reject) VLOG("tbuf refreshes: %llu copied, %llu skipped (clean %llu, dirty %llu, fast-reject %llu; DM_VK_TBUF_HASH_MAX_KB/DM_VK_TBUF_HASH_DIRTY/DM_VK_TBUF_BATCH)", (unsigned long long)g_tb_copied, (unsigned long long)(g_tb_skip_clean + g_tb_skip_dirty), (unsigned long long)g_tb_skip_clean, (unsigned long long)g_tb_skip_dirty, (unsigned long long)g_tb_fast_reject);
+        if (g_tb_copied | g_tb_skip_clean | g_tb_skip_dirty | g_tb_fast_reject | g_tb_no_timg | g_tb_hash_off | g_tb_over_cap | g_tb_dirty_inflight | g_tb_gw_unhashable | g_tb_hash_mismatch | g_tb_sparse_dirty) VLOG("tbuf refreshes: %llu copied, %llu skipped (clean %llu, dirty %llu, fast-reject %llu; DM_VK_TBUF_HASH_MAX_KB/DM_VK_TBUF_HASH_DIRTY/DM_VK_TBUF_BATCH) [copy reasons: no_timg %llu, hash_off_or_zero %llu, over_cap %llu, dirty_inflight %llu, gw_unhashable %llu, hash_mismatch %llu, sparse_dirty %llu]", (unsigned long long)g_tb_copied, (unsigned long long)(g_tb_skip_clean + g_tb_skip_dirty), (unsigned long long)g_tb_skip_clean, (unsigned long long)g_tb_skip_dirty, (unsigned long long)g_tb_fast_reject, (unsigned long long)g_tb_no_timg, (unsigned long long)g_tb_hash_off, (unsigned long long)g_tb_over_cap, (unsigned long long)g_tb_dirty_inflight, (unsigned long long)g_tb_gw_unhashable, (unsigned long long)g_tb_hash_mismatch, (unsigned long long)g_tb_sparse_dirty);
         g_tb_copied = g_tb_skip_clean = g_tb_skip_dirty = g_tb_fast_reject = 0;
+        g_tb_no_timg = g_tb_hash_off = g_tb_over_cap = g_tb_dirty_inflight = g_tb_gw_unhashable = g_tb_hash_mismatch = g_tb_sparse_dirty = 0;
     }
     tpm_ent *pm = &g_tpm[((uint32_t)id * 7u + dim) & 255u];
     if (pm->id == id && pm->dim == dim && pm->mode == mode && pm->ver == ver && pm->fr == fr && pm->wgen == wgen) return 0;
@@ -576,16 +585,16 @@ int vka_tbuf_pending(int id, uint8_t dim) {
     VkFormat vfmt = tbuf_view_fmt(t.f.view, dim);
     pthread_mutex_lock(&g_mu);
     timg *x = img_find(&t, is2d, vfmt);
-    if (!x) { pthread_mutex_unlock(&g_mu); return 1; }
+    if (!x) { g_tb_no_timg++; pthread_mutex_unlock(&g_mu); return 1; }
     if ((x->copied_frame == fr || (x->sparse && x->copied_frame)) && !x->dirty) {
         if (x->sparse && x->copied_frame != fr) {
             uint64_t dnow = nvn_dirty_now(), dstamp = x->dirty_stamp;
             if (dstamp && dnow != dstamp) {
                 pthread_mutex_unlock(&g_mu);
-                if (vka_vmap_any_dirty(t.addr, t.addr + t.bytes, dstamp)) return 1;
+                if (vka_vmap_any_dirty(t.addr, t.addr + t.bytes, dstamp)) { g_tb_sparse_dirty++; return 1; }
                 pthread_mutex_lock(&g_mu);
                 x = img_find(&t, is2d, vfmt);
-                if (!x || x->dirty) { pthread_mutex_unlock(&g_mu); return 1; }
+                if (!x || x->dirty) { g_tb_sparse_dirty++; pthread_mutex_unlock(&g_mu); return 1; }   // became dirty (or vanished) across the recheck: counted with sparse_dirty
                 if (x->dirty_stamp == dstamp) x->dirty_stamp = dnow;
             }
             x->copied_frame = fr;
@@ -601,7 +610,8 @@ int vka_tbuf_pending(int id, uint8_t dim) {
     int t_dirty = x->dirty, t_laid = x->laid, t_hok = x->hash_ok;
     uint64_t dfr = x->dirty_fence, old_hash = x->hash, old_head = x->head_hash;
     pthread_mutex_unlock(&g_mu);
-    if (vktb_can_skip_refresh(t_dirty, dfr, vka_done(), t_laid, t_hok, t.bytes, tbuf_hash_max(), VKA_ENV("DM_VK_TBUF_HASH_DIRTY", 1) != 0)) {
+    uint64_t hcap = tbuf_hash_max(), done = vka_done();   // one fence snapshot for the gate and its reason counter below
+    if (vktb_can_skip_refresh(t_dirty, dfr, done, t_laid, t_hok, t.bytes, hcap, VKA_ENV("DM_VK_TBUF_HASH_DIRTY", 1) != 0)) {
         uint64_t h = 0, hh = 0;
         int rc = vka_tex_gw_hash(t.addr, t.bytes, &h, &hh, old_head, t.bytes > 4096);
         if (rc < 0) g_tb_fast_reject++;
@@ -616,8 +626,13 @@ int vka_tbuf_pending(int id, uint8_t dim) {
                 return 0;
             }
             pthread_mutex_unlock(&g_mu);
+            g_tb_hash_mismatch++;   // the hash matched but the recheck raced a write/eviction: counted here (the copy trigger is the moved state, not the bytes)
         }
-    }
+        else if (rc == 0) g_tb_gw_unhashable++;
+        else g_tb_hash_mismatch++;   // rc == 1 && h != old_hash: bytes changed somewhere past the head
+    } else if (t_dirty && done < dfr) g_tb_dirty_inflight++;
+    else if (t.bytes > hcap) g_tb_over_cap++;
+    else g_tb_hash_off++;   // !hash_ok or !laid (never laid implies no stored hash), or dirty with DM_VK_TBUF_HASH_DIRTY=0
     return 1;
 }
 void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {

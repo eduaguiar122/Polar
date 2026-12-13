@@ -190,6 +190,7 @@ int nxhost_vk_selftest(ANativeWindow *w, int frames) {
     VLOG("selftest: %d frames presented to %s; %s; %s", frames, mtl_has_window() ? "the window" : "no window (dropped)", pl, bad ? "FAILED" : "passed");
     mtl_prog_release(&gp); mtl_prog_release(&cp);
     mtl_tex_release(&ct); mtl_tex_release(&t); mtl_pool_del(base); free(cmd);
+    vka_mem_unplace_drain();   // an async give-back of this pool may still be swapping its pages: the munmap below must not race it
     if (!mapped) munmap(anon, sz);
     return bad;
 }

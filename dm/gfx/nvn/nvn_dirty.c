@@ -416,6 +416,26 @@ int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_
     for (uintptr_t i = p; i <= q; i++) if (atomic_load(&r->gen[i]) > stamp) return 1;   // The generation of the last write before upload is <= the stamp; any later write must be > the stamp
     return 0;
 }
+// 1 only if every page of [addr, addr+len) is strictly PG_PROT through the kept handle (the gw unchanged-skip's
+// stamp-protect-read fast path, vka_tex.c: the caller has just taken its stamp, so a CPU write from here on
+// faults on the PROT pages and stamps past it; a page a write already released is PG_NONE and the caller
+// re-protects in full). The handle is validated exactly as nvn_dirty_since_span validates it (live, bounds)
+// but with NO find_span fallback: an invalid or missing handle is simply "not known protected" (0), and the
+// caller's nvn_dirty_protect re-resolves and protects. Atomic acquire loads only: no mutex, no scan, no CAS.
+// A slot being re-registered under the same memory reads either the old range (bounds/state consistent) or
+// the new one (state zeroed at registration, so its pages read PG_NONE -> 0): the safe direction either way.
+int nvn_dirty_span_all_protected(const void *span, const void *addr, size_t len) {
+    if (!len) return 0;
+    range_t *r = (range_t *)span; uintptr_t a0 = (uintptr_t)addr;
+    if (!r || !atomic_load_explicit(&r->live, memory_order_acquire)) return 0;
+    uintptr_t base = r->base, end = r->end;   // snapshotted once (after the live acquire): no torn re-reads of the bounds below
+    if (a0 < base || a0 > end || len > end - a0) return 0;   // overflow-safe containment: a0+len is never formed
+    _Atomic uint8_t *state = r->state;
+    if (!state) return 0;
+    uintptr_t p = (a0 - base) >> g_shift, q = (a0 + len - 1 - base) >> g_shift;
+    for (uintptr_t i = p; i <= q; i++) if (atomic_load_explicit(&state[i], memory_order_acquire) != PG_PROT) return 0;
+    return 1;
+}
 // The written part of [addr, addr+len) since stamp, by pages: [*lo, *hi) as offsets from addr (clipped to the span). 0 = nothing written; untracked = all of it
 int nvn_dirty_bounds_since(const void *span, const void *addr, size_t len, uint64_t stamp, size_t *lo, size_t *hi) {
     *lo = 0; *hi = len;

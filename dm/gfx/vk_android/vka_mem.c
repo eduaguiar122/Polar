@@ -42,6 +42,7 @@
 #include "vka_fd_alias.h"
 #include "vka_placefail.h"
 #include "vka_fileback.h"
+#include "vka_unplace_q.h"
 #include "../../host/plat/plat_guestmap.h"
 
 static void fb_placed(uintptr_t lo, uintptr_t hi);           // File-backed pools (below): a placement took [lo, hi) from the file
@@ -776,6 +777,97 @@ static void unplace_all(segvec *v) {
     free(v->s); *v = (segvec){0};
 }
 
+// DM_VK_UNPLACE_ASYNC (live, default 1): give-backs run on one FIFO worker ("vk-unplace") instead of
+// blocking the finalizing thread in unplace_all's fence wait (100-190 ms stalls under P3R pool churn).
+// Invariants (persona3-batch2-audit-135303.md, Task 4c): detach + pend registration stay synchronous
+// on the caller under g_pl/g_rw (uncover above); the wait fence is captured at detach (mtl_pool_del)
+// and waited here with NO lock held (never g_pl/g_rw/g_pendmu/g_qmu), preserving unplace's
+// wait-then-readonly order against the completion thread (above); the pool's fb_gone (back=1) runs
+// here only after all its segments' unplace and BEFORE their pend_done (it takes g_pl -> g_fbmu, the
+// existing order, g_qmu long released), so cover()'s pend_wait — which drops g_pl while waiting —
+// cannot release a placement or a vka_mem_release onto the range while fb_gone still owns it;
+// the queue is bounded (64 jobs / 64 MiB, vka_unplace_q.h) and any refusal runs inline on the caller
+// exactly as before (caller-help backpressure); atexit drains and joins the worker. Lock order:
+// g_qmu is a leaf (taken alone to push/pop, never nested with g_pl/g_rw/g_pendmu/g_pmu/g_fbmu).
+enum { VKUP_CAP = 64 };
+static uint64_t vkup_max_bytes(void) { return 64ull << 20; }
+typedef struct { segvec v; uint64_t wait_fence; uintptr_t fb_lo, fb_hi; } vkup_job;
+static vkup_ent g_upq_ents[VKUP_CAP];
+static vkup_ring g_upq;
+static pthread_mutex_t g_qmu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_qcv = PTHREAD_COND_INITIALIZER;
+static pthread_once_t g_upq_once = PTHREAD_ONCE_INIT;
+static pthread_t g_upq_thr;
+static _Atomic int g_upq_started;   // set by the once-init, cleared by vkup_shutdown: read by enqueuers without g_qmu, hence atomic
+static int g_upq_failed, g_upq_stop;   // failed: written/read only across pthread_once (synchronized there); stop: under g_qmu only
+static _Atomic uint64_t g_upq_enq, g_upq_inline, g_upq_done;
+static void *vkup_worker(void *arg) {
+    (void)arg;
+    pthread_setname_np(pthread_self(), "vk-unplace");
+    for (;;) {
+        pthread_mutex_lock(&g_qmu);
+        vkup_job *j;
+        while (!(j = (vkup_job *)vkup_pop(&g_upq, NULL))) {
+            if (g_upq_stop) { pthread_mutex_unlock(&g_qmu); return NULL; }   // drained: exit (atexit join)
+            pthread_cond_wait(&g_qcv, &g_qmu);
+        }
+        pthread_mutex_unlock(&g_qmu);
+        int waited = vka_wait_done(j->wait_fence, vka_hang_ns()) && !vka_hung();   // no lock held: the fence wait (the stall this removes from callers) blocks only this thread
+        for (int i = 0; i < j->v.n; i++) unplace(&j->v.s[i], waited, j->wait_fence);
+        fb_gone(j->fb_lo, j->fb_hi, 1);   // after every segment's unplace, BEFORE pend_done: fb_gone takes g_pl -> g_fbmu, and pend_wait (which drops g_pl while waiting) must not release a placement/release onto the range while fb_gone still owns it
+        for (int i = 0; i < j->v.n; i++) pend_done(j->v.s[i].lo, j->v.s[i].hi);
+        free(j->v.s);
+        pthread_mutex_lock(&g_qmu); atomic_fetch_add(&g_upq_done, 1); pthread_cond_broadcast(&g_qcv); pthread_mutex_unlock(&g_qmu);   // done++ under g_qmu, before the broadcast: vka_mem_unplace_drain checks enq!=done under the same mutex, so no missed wakeup
+        free(j);
+    }
+}
+static void vkup_shutdown(void) {
+    if (!atomic_exchange(&g_upq_started, 0)) return;
+    pthread_mutex_lock(&g_qmu); g_upq_stop = 1; pthread_cond_broadcast(&g_qcv); pthread_mutex_unlock(&g_qmu);
+    pthread_join(g_upq_thr, NULL);   // the worker exits only once the queue is empty: pending jobs drain first
+}
+static void vkup_once_init(void) {
+    vkup_init(&g_upq, g_upq_ents, VKUP_CAP);
+    if (pthread_create(&g_upq_thr, NULL, vkup_worker, NULL)) { g_upq_failed = 1; return; }
+    atomic_store(&g_upq_started, 1);
+    atexit(vkup_shutdown);
+}
+// Wait until every queued give-back has completed (the selftest's munmap after mtl_pool_del must not
+// race the worker's swap over the range). Both counters move only under g_qmu (enqueue increments enq
+// together with the push; the worker increments done before its broadcast), and this check runs under
+// g_qmu, so enq==done is a sound "nothing pending" test with no missed wakeup.
+void vka_mem_unplace_drain(void) {
+    if (!atomic_load(&g_upq_started)) return;
+    pthread_mutex_lock(&g_qmu);
+    while (atomic_load(&g_upq_enq) != atomic_load(&g_upq_done)) pthread_cond_wait(&g_qcv, &g_qmu);
+    pthread_mutex_unlock(&g_qmu);
+}
+// 1 = the job (segments + fence + deferred fb_gone) now belongs to the worker: the caller must not
+// touch *v again. 0 = caller runs unplace_all + fb_gone inline exactly as before (backpressure:
+// switch off, worker unavailable/stopping, queue at its count/byte cap, or one job over the byte cap).
+static int vkup_try_enqueue(segvec *v, uint64_t wait_fence, uintptr_t fb_lo, uintptr_t fb_hi) {
+    if (!VKA_ENV("DM_VK_UNPLACE_ASYNC", 1)) return 0;
+    pthread_once(&g_upq_once, vkup_once_init);
+    if (g_upq_failed || !atomic_load(&g_upq_started)) return 0;
+    uint64_t bytes = 0;
+    for (int i = 0; i < v->n; i++) bytes += v->s[i].hi - v->s[i].lo;
+    vkup_job *j = calloc(1, sizeof *j);
+    if (!j) return 0;
+    *j = (vkup_job){*v, wait_fence, fb_lo, fb_hi};
+    pthread_mutex_lock(&g_qmu);
+    int ok = !g_upq_stop && vkup_push(&g_upq, j, bytes, vkup_max_bytes());
+    uint64_t n = 0;
+    if (ok) { n = atomic_fetch_add(&g_upq_enq, 1) + 1; pthread_cond_signal(&g_qcv); }   // enq counted only inside g_qmu, together with the push it counts (drain's check is likewise under g_qmu: no window where enq==done hides a queued job, and no rollback on refusal)
+    pthread_mutex_unlock(&g_qmu);
+    if (!ok) { free(j); return 0; }
+    if (n <= 8 || !(n & (n - 1)) || !(n % 256)) {
+        uint64_t dn = atomic_load(&g_upq_done), in = atomic_load(&g_upq_inline);
+        pthread_mutex_lock(&g_qmu); int qc = g_upq.count; uint64_t qb = g_upq.queued_bytes; pthread_mutex_unlock(&g_qmu);
+        VLOG("async give-back: %llu jobs handed to the vk-unplace worker (%llu done, %llu inline fallbacks; queued %d jobs, %llu of %llu bytes)", (unsigned long long)n, (unsigned long long)dn, (unsigned long long)in, qc, (unsigned long long)qb, (unsigned long long)vkup_max_bytes());
+    }
+    return 1;
+}
+
 // The segments one pool holds references on (by start)
 typedef struct { uintptr_t *lo; int n, cap; } seglist;
 static void sl_add(seglist *l, uintptr_t lo) { if (l->n == l->cap) { l->cap = l->cap ? l->cap * 2 : 2; l->lo = realloc(l->lo, (size_t)l->cap * sizeof *l->lo); } l->lo[l->n++] = lo; }
@@ -841,7 +933,10 @@ static void lazy_release_note(uintptr_t lo, uintptr_t hi);
 int vka_mem_release(uintptr_t lo, uintptr_t hi) {
     if (!vka_ok() || hi <= lo) return 0;
     segvec v = {0};
-    pthread_mutex_lock(&g_pl); pthread_rwlock_wrlock(&g_rw);
+    pthread_mutex_lock(&g_pl);
+    if (lock_whole()) pthread_rwlock_wrlock(&g_rw);
+    pend_wait(lo, hi);   // an async give-back (DM_VK_UNPLACE_ASYNC) may still own segments over this range (its pend ranges stay registered until after fb_gone): wait it out, or the host's munmap/mmap after us races the worker's swap. pend_wait's precondition/postcondition (cover()'s pattern): entered with g_pl held (+ g_rw iff lock_whole), returns with g_pl held (+ g_rw iff lock_whole) — it drops g_rw only when lock_whole, so g_rw must NOT be taken before it under the default: sleeping in pend_wait holding g_rw then reacquiring g_pl would invert the g_pl -> g_rw order (AB-BA). Taking g_rw after it returns (still under g_pl, so no new pend — detach needs g_pl — can appear in between) restores the scan's locks; the scan then re-reads the table afresh.
+    if (!lock_whole()) pthread_rwlock_wrlock(&g_rw);
     int k = sg_find(lo); if (k < 0 || g_sg[k].hi <= lo) k++;
     while (k < g_nsg && g_sg[k].lo < hi) {
         static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 8) VRED("guest memory %#lx+%#lx is given back under live pool memory %#lx+%#lx: that memory leaves the GPU", (unsigned long)lo, (unsigned long)(hi - lo), (unsigned long)g_sg[k].lo, (unsigned long)(g_sg[k].hi - g_sg[k].lo));
@@ -1473,6 +1568,9 @@ void mtl_pool_del(const void *mem) {
     if (!e.segs.n) { free(e.segs.lo); fb_gone((uintptr_t)mem, (uintptr_t)mem + e.size, 1); return; }
     segvec v = {0}; uint64_t t0 = mono_ns();
     pthread_mutex_lock(&g_pl); pthread_rwlock_wrlock(&g_rw); uncover(&e.segs, &v); pthread_rwlock_unlock(&g_rw); pthread_mutex_unlock(&g_pl);
+    uint64_t vfence = vka_fence_last();   // captured at detach, before any lock is dropped for the wait (DM_VK_UNPLACE_ASYNC invariant 2)
+    if (v.n && vkup_try_enqueue(&v, vfence, (uintptr_t)mem, (uintptr_t)mem + e.size)) { atomic_fetch_add(&g_give_ns, mono_ns() - t0); return; }   // give-back attribution = this thread's actual stall (detach + enqueue); the worker unplaces every segment, then fb_gone, then pend_done; pend ranges stay registered until then (cover waits)
+    if (v.n) atomic_fetch_add(&g_upq_inline, 1);   // backpressure/off/unavailable: the inline path below, exactly as before Batch 2
     unplace_all(&v);
     atomic_fetch_add(&g_give_ns, mono_ns() - t0);
     fb_gone((uintptr_t)mem, (uintptr_t)mem + e.size, 1);

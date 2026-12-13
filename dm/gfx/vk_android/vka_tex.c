@@ -1282,17 +1282,18 @@ static void img_edges_take(vka_img *im) {
     im->edged = 0;
     if (im->vpool || !im->span || !im->mem) return;
     if (dm_guest_unmapped((uintptr_t)im->mem, im->L.size)) return;   // the edges are read in place: a page the guest has not mapped would fault
-    uintptr_t pg = nvn_dirty_block_bytes(); if (!pg) pg = (uintptr_t)getpagesize();
+    uintptr_t blk = nvn_dirty_block_bytes(); uintptr_t pg = blk ? blk : (uintptr_t)getpagesize();
     uintptr_t r[2][2], ia, ie;
     uintptr_t a = (uintptr_t)im->mem, e = a + im->L.size;
     ia = (a + pg - 1) & ~(pg - 1); ie = e & ~(pg - 1);
     if (ie <= ia) { r[0][0] = a; r[0][1] = e; r[1][0] = r[1][1] = 0; }
     else { r[0][0] = a; r[0][1] = ia; r[1][0] = ie; r[1][1] = e; }
     for (int i = 0; i < 2; i++) im->edge_h[i] = r[i][1] > r[i][0] ? ft_hash(r[i][0], r[i][1]) : 0;
+    im->edge_blk = blk;   // the block size these edge ranges were hashed under: a later growth (4 KiB -> 64 KiB) makes the stored ranges stale, and the gw skip below retakes instead of trusting them
     im->edged = !nvn_dirty_since_span(im->span, im->mem, im->L.size, im->stamp);
 }
 static int img_edges_clean(vka_img *im) {
-    if (!im || !im->edged || im->vpool || !im->span || !im->mem) return 0;
+    if (!im || !im->edged || im->edge_blk != nvn_dirty_block_bytes() || im->vpool || !im->span || !im->mem) return 0;   // edges taken under another block size cover different ranges (the hash compare below would also miss, by length seed: this just says so directly)
     if (dm_guest_unmapped((uintptr_t)im->mem, im->L.size)) return 0;
     uintptr_t pg = nvn_dirty_block_bytes(); if (!pg) pg = (uintptr_t)getpagesize();
     uintptr_t r[2][2], ia, ie;
@@ -1364,7 +1365,7 @@ static void upload_tracked(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);   // (a sparse pool's storage is read through its page table: upload_)
     if (!c && !im->vpool) c = unmapped_content(t);
     img_last_mem_save(im, t, c != NULL);
-    if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); if (!im->vpool && im->mem && t->L.size) { im->gw_hash = vktb_hash_oneshot(c, t->L.size); im->gw_hash_ok = 1; } free(c); g_gw_over++; } else { upload(im, t, cb); if (!im->vpool && im->mem && t->L.size) { im->gw_hash = vktb_hash_oneshot(t->mem, t->L.size); im->gw_hash_ok = 1; } }
+    if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); if (!im->vpool && im->mem && t->L.size) { im->gw_hash = vktb_hash_oneshot4(c, t->L.size); im->gw_hash_ok = 1; } free(c); g_gw_over++; } else { upload(im, t, cb); if (!im->vpool && im->mem && t->L.size) { im->gw_hash = vktb_hash_oneshot4(t->mem, t->L.size); im->gw_hash_ok = 1; } }
     if (vka_nan_on()) { im->head = mem_hash(t->mem, t->L.size < 64 ? t->L.size : 64); im->up_fence = vka_fence_last() + 1;
         if (!im->snap) im->snap = malloc(256); if (im->snap) memcpy(im->snap, t->mem, t->L.size < 256 ? t->L.size : 256); }
 }
@@ -1372,7 +1373,7 @@ static void upload_fill(vka_img *im, const tex_t *t, VkCommandBuffer cb) {   // 
     uint8_t *c = im->vpool ? NULL : gw_content(t->mem, t->L.size, &im->gw_seen);
     if (!c && !im->vpool) c = unmapped_content(t);
     img_last_mem_save(im, t, c != NULL);
-    if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); if (!im->vpool && im->mem && t->L.size) { im->gw_hash = vktb_hash_oneshot(c, t->L.size); im->gw_hash_ok = 1; } free(c); g_gw_over++; } else { upload(im, t, cb); if (!im->vpool && im->mem && t->L.size) { im->gw_hash = vktb_hash_oneshot(t->mem, t->L.size); im->gw_hash_ok = 1; } }
+    if (c) { tex_t tc = *t; tc.mem = c; upload(im, &tc, cb); if (!im->vpool && im->mem && t->L.size) { im->gw_hash = vktb_hash_oneshot4(c, t->L.size); im->gw_hash_ok = 1; } free(c); g_gw_over++; } else { upload(im, t, cb); if (!im->vpool && im->mem && t->L.size) { im->gw_hash = vktb_hash_oneshot4(t->mem, t->L.size); im->gw_hash_ok = 1; } }
 }
 static size_t linear_stride(const nvn_texdesc *d, uint32_t fallback_stride, size_t pitch) {
     if (d->stride) return d->stride;
@@ -5080,17 +5081,20 @@ void vka_tex_prepare(VkCommandBuffer cb) {
                     int eq = 0;
                     if (has_lm) {
                         uint64_t st = im->track ? nvn_dirty_now() : 0;
-                        if (im->track) nvn_dirty_protect(im->mem, im->L.size);
+                        // Stamp before the protection check: on PG_PROT pages a CPU write from here faults and stamps past st, so the skip below stays sound without re-protecting (lockless fast path); anything else re-protects in full.
+                        if (im->track && !nvn_dirty_span_all_protected(im->span, im->mem, im->L.size)) nvn_dirty_protect(im->mem, im->L.size);
                         eq = memcmp(im->last_mem, im->mem, im->L.size) == 0;
-                        if (eq && im->track) { im->stamp = st; img_edges_take(im); }
+                        if (eq && im->track) { im->stamp = st; if (!im->edged || im->edge_blk != nvn_dirty_block_bytes()) img_edges_take(im); }   // edged at this block size: the edge hashes still describe these bytes (whole-storage equality just proved); a never-edged image, or one edged under a smaller block, takes them now
                     }
-                    int hh = im->gw_hash_ok && !dm_guest_unmapped((uintptr_t)im->mem, im->L.size);
-                    int heq = 0;
-                    if (!has_lm && hh) {   // Tier 2 lazily: only when Tier 1 had no retained copy to compare (never hash after Tier 1 ran)
-                        uint64_t st2 = im->track ? nvn_dirty_now() : 0;
-                        if (im->track) nvn_dirty_protect(im->mem, im->L.size);
-                        heq = vktb_hash_oneshot(im->mem, im->L.size) == im->gw_hash;
-                        if (heq && im->track) { im->stamp = st2; img_edges_take(im); }   // a CPU write during the hash faults on the protected pages and moves the stamp past st2
+                    int hh = 0, heq = 0;
+                    if (!has_lm && im->gw_hash_ok) {   // Tier 2 lazily: only when Tier 1 had no retained copy to compare (never hash after Tier 1 ran; the unmapped walk likewise only runs here)
+                        hh = !dm_guest_unmapped((uintptr_t)im->mem, im->L.size);
+                        if (hh) {
+                            uint64_t st2 = im->track ? nvn_dirty_now() : 0;
+                            if (im->track && !nvn_dirty_span_all_protected(im->span, im->mem, im->L.size)) nvn_dirty_protect(im->mem, im->L.size);
+                            heq = vktb_hash_oneshot4(im->mem, im->L.size) == im->gw_hash;
+                            if (heq && im->track) { im->stamp = st2; if (!im->edged || im->edge_blk != nvn_dirty_block_bytes()) img_edges_take(im); }   // a CPU write during the hash faults on the protected pages and moves the stamp past st2
+                        }
                     }
                     if (vka_gwo_decide(0, has_lm, eq, hh, heq) != VKA_GWO_UPLOAD) {
                         im->gw_seen = rg->seq;
