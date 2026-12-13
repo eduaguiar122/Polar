@@ -1038,8 +1038,10 @@ static int rp_area_fits(const p_scissor *sc, int has_sc, const vka_dstate *d, co
 }
 // Opens the pass over the bound targets: 0 = it cannot (no target can be an attachment), logged
 static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d) {
+    vka_clear_flush(g_cb);   // DM_VK_CLEAR_BAR_COALESCE: a pass never opens over a deferred clear (also when the pass stays open, above the early return)
     if (R.on) { if (!g_pass_keep || (rt_same(rt, has_rt, &R.rt, R.has_rt) && rp_area_fits(sc, has_sc, d, rt, has_rt))) return 1; vka_rp_end(); }   // a new SET_RT of other targets ends the pass at its first draw (exec does not)   // a new SET_RT of other targets ends the pass at its first draw (exec does not)
     if (PC.n && !rt_same(rt, has_rt, &PC.rt, 1)) pc_flush();                             // clears of other targets: done before
+    vka_clear_flush(g_cb);   // DM_VK_CLEAR_BAR_COALESCE: clears pc_flush just emitted (deferred) are barriered here, before the pass begins (second flush; the one at the top covers pendings from before this call — both are one load when idle)
     VkRenderingAttachmentInfo ca[8], da = {0}, sa; uint32_t w = UINT32_MAX, h = UINT32_MAX, layers = UINT32_MAX, samples = 0;
     vka_img *fb_im[9]; uint32_t fb_lv[9]; int nfb = 0;   // the attachments' images and levels (vka_tex_feedback)
     vka_img *s_im[9] = {0}; uint32_t s_lv[9] = {0}, s_nl[9] = {0};   // per colour slot and the depth / stencil target (8): for a classic pass's framebuffer
@@ -2769,6 +2771,9 @@ static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], in
     uint64_t mi_tgen_now = 0, mi_twgen_now = 0, mi_fr_now = 0;
     int mi_gens_ok = 0;
     int has_tbuf = vka_tbuf_has_any(), has_bc = vka_tex_bc_dirty_any();
+    int tb_ids[64];
+    uint8_t tb_dims[64];
+    int ntb = 0;   // pending buffer-texture refreshes collected for vka_tbuf_refresh_many (real run only; dry returns at the first)
     for (int st = 0; st < VKA_NSTAGE; st++) {
         if (!sh[st]) continue;
         int skip_loop = 0;
@@ -2794,7 +2799,8 @@ static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], in
                     vka_tex_id_view(x->tid, g_cb, x->dim, wbf_view_of_binding(x->what == VKA_R_IMG, x->flags, DMSH_VK_BF_RW), NULL);
                 } else if (has_tbuf && x->what == VKA_R_TEX && vka_tbuf_pending(x->tid, x->dim)) {   // a buffer texture read as an image: its copy (vka_tbuf.c), outside the pass
                     any = 1; if (dry) return 1;
-                    vka_tbuf_refresh(x->tid, x->dim, g_cb);
+                    if (ntb < 64) { tb_ids[ntb] = x->tid; tb_dims[ntb] = x->dim; ntb++; }   // DM_VK_TBUF_BATCH: refreshed together at the end of make_images (one barrier pair, not two per copy)
+                    else vka_tbuf_refresh(x->tid, x->dim, g_cb);
                 } else if (has_bc && x->what == VKA_R_TEX && vka_tex_id_bc_pending(x->tid)) {   // aliased BC texture: flush coalesced block writes outside the pass
                     any = 1; if (dry) return 1;
                     vka_tex_id_bc_flush(x->tid, g_cb);
@@ -2840,6 +2846,7 @@ static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], in
             }
         }
     }
+    if (ntb) vka_tbuf_refresh_many(tb_ids, tb_dims, ntb, g_cb);   // DM_VK_TBUF_BATCH: one barrier pair for the draw's buffer-texture copies (still outside any pass: make_images runs before rp_begin, or after rp_end on a split)
     return any;
 }
 
@@ -4720,6 +4727,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     if (!g_cb || !draws_on() || !statics()) { g_skipped++; return; }
     if (!d->inited) vka_dstate_reset(d);
     vka_rp_end();
+    vka_clear_flush(g_cb);   // DM_VK_CLEAR_BAR_COALESCE: rp_end records no barrier when no pass was open, so flush explicitly before this dispatch's work
     vka_shader *sh[VKA_NSTAGE] = {0}; unsigned bad = 0;
     if (!resolve(d->cprog, 5, &sh[5], &bad)) SKIP("dispatch skipped: no shader library");
     if (bad) { g_skipped++; SKIP_COUNT(bad); return; }   // (a missing compute shader: logged once per key by vka_shader.c miss_compute; resolved again when the layer grows)
@@ -4827,13 +4835,20 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         }
       } }
   ndsr_net:
-    for (int i = 0; i < g_wk.n[5]; i++) {
-        if (g_wk.r[5][i].what == VKA_R_TEX && g_wk.r[5][i].tid) {
-            if (vka_tbuf_pending(g_wk.r[5][i].tid, g_wk.r[5][i].dim))
-                vka_tbuf_refresh(g_wk.r[5][i].tid, g_wk.r[5][i].dim, g_cb);   // buffer textures read as images: their copies (vka_tbuf.c; no pass is open)
-            else if (vka_tex_id_bc_pending(g_wk.r[5][i].tid))
-                vka_tex_id_bc_flush(g_wk.r[5][i].tid, g_cb);                 // aliased BC texture: flush coalesced block writes (no pass is open)
+    {   // buffer textures read as images: their copies (vka_tbuf.c; no pass is open), batched (DM_VK_TBUF_BATCH)
+        int tb_ids[64];
+        uint8_t tb_dims[64];
+        int ntb = 0;
+        for (int i = 0; i < g_wk.n[5]; i++) {
+            if (g_wk.r[5][i].what == VKA_R_TEX && g_wk.r[5][i].tid) {
+                if (vka_tbuf_pending(g_wk.r[5][i].tid, g_wk.r[5][i].dim)) {
+                    if (ntb < 64) { tb_ids[ntb] = g_wk.r[5][i].tid; tb_dims[ntb] = g_wk.r[5][i].dim; ntb++; }
+                    else vka_tbuf_refresh(g_wk.r[5][i].tid, g_wk.r[5][i].dim, g_cb);
+                } else if (vka_tex_id_bc_pending(g_wk.r[5][i].tid))
+                    vka_tex_id_bc_flush(g_wk.r[5][i].tid, g_cb);                 // aliased BC texture: flush coalesced block writes (no pass is open)
+            }
         }
+        if (ntb) vka_tbuf_refresh_many(tb_ids, tb_dims, ntb, g_cb);
     }
     if (!bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) { g_skipped++; return; }
     if (V.fb_loop) vka_tex_fb_loop_take();

@@ -1032,6 +1032,7 @@ static void chunk(void) {
     if (ts) { g_part_draws[k][part - 1] = (uint32_t)(g_stat_draws - g_chunk_d0); g_slot_parts[k] = part + 1; }
     if (VKA_ENV("DM_VK_PARTLOG", 0)) { char zb[400]; vka_rp_zstats(zb, sizeof zb);
         VLOG("part %u of the submission of frame %llu ended at %.3f s: %llu draws%s", part, (unsigned long long)sub_frame(), now_ns() / 1e9, (unsigned long long)(g_stat_draws - g_chunk_d0), zb); }
+    vka_clear_flush(g_cb);   // DM_VK_CLEAR_BAR_COALESCE: the part's deferred clears are ordered before it ends
     vka_cr_pass_end();
     cr_sub_commit();
     vka_gbar_settle(g_cb);   // a game barrier left pending (vka_gbar.c), in this part: it covers the parts after it
@@ -1125,6 +1126,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     ops = carry_take(fence, signal, ops, &n);
     if (!g_cb) { if (signal) vka_fence_cpu(signal, ops, n, post_run); else free(ops); return fence; }
     vka_rp_end();
+    vka_clear_flush(g_cb);   // DM_VK_CLEAR_BAR_COALESCE: no deferred clear crosses the submission boundary (rp_end records none when no pass was open)
     cr_sub_commit();
     if (VKA_ENV("DM_VK_PARTLOG", 0) && g_nx) { char zb[400]; vka_rp_zstats(zb, sizeof zb); VLOG("last part of the submission of frame %llu: %llu draws%s", (unsigned long long)sub_frame(), (unsigned long long)(g_stat_draws - g_chunk_d0), zb); }
     vka_disp_settle(g_cb);   // the submission's last dispatches before the steps below and the next submission's (vka_draw.c "Dispatch order")
@@ -1296,8 +1298,41 @@ static int clear_in_pass(const vka_pclear *c) {
     vka_rp_end();
     return 0;
 }
+// DM_VK_CLEAR_BAR_COALESCE (live, default 1): consecutive outside-pass clears (vka_clear_outside, e.g. the
+// six GBuffer/depth clears before a deferred pass) share one trailing barrier instead of one per clear.
+// The barrier is deferred (g_clr_cb names the buffer carrying it) and flushed before any other image work: vka_barrier_at (every full
+// barrier), rp_begin, vka_dispatch, chunk()/sub_commit (part/submission ends), and same-image hazards in
+// clear_tex/copy_bt/copy_t2t/upload. A second clear of an image already pending (or a 17th distinct image)
+// flushes first, so no image is ever cleared twice under one deferred barrier. 0: barrier per clear, as before.
+static _Atomic(VkCommandBuffer) g_clr_cb;   // the command buffer carrying the deferred clears (VK_NULL_HANDLE: none), like vka_disp_pend
+static VkImage g_clr_imgs[16];
+static int g_clr_nimg;
+void vka_clear_flush(VkCommandBuffer cb) {
+    if (!cb) return;
+    VkCommandBuffer p = cb;
+    if (!atomic_compare_exchange_strong_explicit(&g_clr_cb, &p, VK_NULL_HANDLE, memory_order_acq_rel, memory_order_acquire)) return;   // not this buffer's clears (or none): never barrier into another command buffer
+    g_clr_nimg = 0;
+    vka_barrier(cb);
+}
+void vka_clear_settle_by_barrier(VkCommandBuffer cb) {
+    if (!cb) return;
+    VkCommandBuffer p = cb;
+    if (atomic_compare_exchange_strong_explicit(&g_clr_cb, &p, VK_NULL_HANDLE, memory_order_acq_rel, memory_order_acquire)) g_clr_nimg = 0;   // the caller's own full barrier orders the deferred clears: forget them, emit nothing
+}
+void vka_clear_flush_img(VkCommandBuffer cb, VkImage img) {
+    if (!cb || !img || atomic_load_explicit(&g_clr_cb, memory_order_acquire) != cb) return;
+    for (int i = 0; i < g_clr_nimg; i++) if (g_clr_imgs[i] == img) { vka_clear_flush(cb); return; }
+}
 void vka_clear_outside(const vka_pclear *c) {
     vka_img *im = c->im; VkClearValue val = c->out;
+    int coalesce = VKA_ENV("DM_VK_CLEAR_BAR_COALESCE", 1) != 0;
+    if (coalesce && atomic_load_explicit(&g_clr_cb, memory_order_acquire) == g_cb) {
+        int again = g_clr_nimg >= 16;
+        for (int i = 0; i < g_clr_nimg && !again; i++) if (g_clr_imgs[i] == im->img) again = 1;
+        if (again) vka_clear_flush(g_cb);
+    }
+    // A pending set in another (already-ended) command buffer cannot be flushed into this one and needs none:
+    // same-queue submission order already ran it before this buffer's work; the deferral below starts a fresh set for g_cb.
     if (c->ci >= 0) {
         int is3d = im->d.target == NVN_TEXTURE_TARGET_3D, some = is3d && (c->l0 || c->nl < vka_img_slices(im, c->lv));   // some of a 3D texture's slices: through a 2D-array view of them
         if (c->whole && c->fmt == im->f.vk && !some) {
@@ -1308,7 +1343,11 @@ void vka_clear_outside(const vka_pclear *c) {
         if (c->whole) { VkImageSubresourceRange rg = {c->asp, c->lv, 1, c->l0, c->nl}; vk.vkCmdClearDepthStencilImage(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &val.depthStencil, 1, &rg); }
         else clear_rect(im, im->f.vk, c->asp, c->lv, c->l0, c->nl, c->rc, &val);
     }
-    vka_barrier(g_cb);
+    if (coalesce) {
+        if (atomic_load_explicit(&g_clr_cb, memory_order_acquire) != g_cb) g_clr_nimg = 0;   // none pending for this buffer (or a stale set from an ended one): start fresh
+        if (g_clr_nimg < 16) g_clr_imgs[g_clr_nimg++] = im->img;
+        atomic_store_explicit(&g_clr_cb, g_cb, memory_order_release);
+    } else vka_barrier(g_cb);
     if (c->ci >= 0 && im->bc_has_alias) vka_tex_img_bc_mark(im, im->base + c->lv, c->l0, c->nl, 0, 0, 0, 0);
 }
 static void clear_color(const p_clear_color *c) {
@@ -1419,6 +1458,7 @@ static void clear_tex(const p_clear_tex *c) {
     if (vka_pass_throttle_skip(c->tex->serial)) return;
     vka_img *im = vka_tex_get(c->tex, g_cb); vka_fmt f;
     if (!im || !vka_fmt_of(c->has_view && c->view.set_format ? c->view.format : c->tex->d.format, &f)) return;
+    vka_clear_flush_img(g_cb, im->img);   // DM_VK_CLEAR_BAR_COALESCE: a deferred outside clear of this image orders before this clear
     if (f.kind >= 3) { VRED_ONCE("ClearTexture of a depth / stencil texture (format %#x)", c->tex->d.format); return; }
     unsigned chm = fmt_chmask(c->has_view && c->view.set_format ? c->view.format : c->tex->d.format);
     if ((c->mask & chm) != chm) { if (c->mask & 0xf) VRED_ONCE("ClearTexture with channel mask %#x is not on Vulkan yet: skipped", c->mask); return; }
@@ -1452,6 +1492,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     if (!c->tex) return;
     vka_img *im = vka_tex_get(c->tex, g_cb);
     if (!im) return;
+    vka_clear_flush_img(g_cb, im->img);   // DM_VK_CLEAR_BAR_COALESCE: a deferred clear of this image orders before the copy reads/writes it
     if (to_tex) vka_tex_own(im, g_cb);
     else if (vka_tex_bc_dirty_any() && im->f.bw == 4 && im->f.bh == 4) vka_tex_img_bc_flush(im, g_cb);
     VkImageAspectFlags asp = copy_aspect(im, to_tex ? "buffer → texture copy" : "texture → buffer copy"); if (!asp) return;
@@ -1563,6 +1604,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
             }
         }
     }
+    if (to_tex) im->gw_hash_ok = 0;   // DM_VK_GW_UNCHANGED_SKIP: a buffer->texture copy rewrites this image outside upload_tracked/upload_fill
     g_stat_ops++;
     vka_barrier(g_cb);
     if (to_tex && im->bc_has_alias)
@@ -1651,6 +1693,9 @@ static void copy_t2t(const p_copy_t2t *c) {
     if (!c->src || !c->dst) return;
     vka_img *s = vka_tex_get(c->src, g_cb), *d = vka_tex_get(c->dst, g_cb);
     if (!s || !d) return;
+    vka_clear_flush_img(g_cb, s->img);   // DM_VK_CLEAR_BAR_COALESCE: deferred clears of either side order before the copy
+    vka_clear_flush_img(g_cb, d->img);
+    d->gw_hash_ok = 0;   // DM_VK_GW_UNCHANGED_SKIP: this copy rewrites the destination outside upload_tracked/upload_fill
     if (vka_tex_bc_dirty_any() && s->f.bw == 4 && s->f.bh == 4) vka_tex_img_bc_flush(s, g_cb);
     vka_tex_own(d, g_cb);
     unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
@@ -2416,7 +2461,7 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_COPY_B2T: if (g_cb) { const p_copy_b2t *cb = a; if (cb->tex) vka_rp_discard_clear(cb->tex->serial); copy_bt(a, 1); } break;
         case OP_COPY_T2B: mdx_write(); vka_draw_ub_bump(); if (g_cb) { vka_rw_pre(g_cb); copy_bt(a, 0); vka_rw_point(g_cb, 't', 0, 0, 0); } break;
         case OP_COPY_T2T: if (g_cb) { const p_copy_t2t *ct = a; if (ct->dst) vka_rp_discard_clear(ct->dst->serial); copy_t2t(a); } break;
-        case OP_DLSS: if (!S.rc_skip) { vka_rp_discard_clear_all(); if (g_cb) dlss_eval(a); } break;
+        case OP_DLSS: if (!S.rc_skip) { vka_rp_discard_clear_all(); if (g_cb) { vka_clear_flush(g_cb); dlss_eval(a); } } break;   // DM_VK_CLEAR_BAR_COALESCE: DLSS reads/writes images with no barrier of its own before it
         case OP_DISCARD_COLOR: if (!S.rc_skip && g_cb && S.has_rt) { const p_discard_color *dc = a; if (dc->index >= 0 && dc->index < S.rt.n && dc->index < 8 && S.rt.color[dc->index]) vka_rp_discard_color(S.rt.color[dc->index]); } break;
         case OP_DISCARD_DS: if (!S.rc_skip && g_cb && S.has_rt && S.rt.depth) vka_rp_discard_ds(S.rt.depth); break;
         case OP_BARRIER: if (g_cb && !bar_kept) { int32_t bits; memcpy(&bits, a, 4); if (!vka_gbar_game(g_cb, (uint32_t)bits)) vka_barrier(g_cb); } break;   // (vka_gbar.c: between dispatches, a compute-to-compute barrier at the next one)

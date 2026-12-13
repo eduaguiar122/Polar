@@ -339,6 +339,7 @@ typedef struct vka_img {
     uint64_t edge_h[2]; int edged;
     uint64_t hash;           // DM_VK_NANSCAN: a hash of the storage at the last upload (vka_tex_id_check)
     uint64_t gw_seen; int from_mem; uint64_t head, up_fence; uint8_t *snap;   // head, up_fence: DM_VK_NANSCAN's storage watch   // the newest GPU write into guest memory its last upload included (vka_tex.c gw_t); content from guest storage (ST_TRACK / ST_FILL)
+    uint64_t gw_hash; uint8_t gw_hash_ok;   // DM_VK_GW_UNCHANGED_SKIP: hash of the storage bytes at the last upload (vka_tex.c upload_tracked/upload_fill); 0 = none stored (sparse, or none uploaded yet)
     uint8_t *last_mem, *last_lin; uint32_t last_mem_sz, last_lin_sz;   // DM_VK_TEX_UNCHANGED_SKIP: exact last-uploaded bytes for <=128 KiB pure CPU-uploaded textures (memcmp skip)
     vka_reg_cache *reg_cache;                                           // DM_VK_TEX_REG_DEDUP: per-slice/rect hashes for multi-layer/sub-rect WriteTexels deduplication
     vka_hot_st hot;   // DM_VK_TEX_HOT_PROMOTE/DEMOTE: sliding-window promotion & dirty-span polling without mprotect fault storms
@@ -434,6 +435,9 @@ uint32_t vka_bindless_tex_slots(void);   // the sampled-image pool table's lengt
 VkDescriptorSetLayout vka_bindless_layout(void);
 void vka_bindless_init(void);
 void vka_barrier_at(VkCommandBuffer cb, const char *file, int line);   // a full memory barrier (the replay orders every transfer op after the previous one)
+void vka_clear_flush(VkCommandBuffer cb);   // DM_VK_CLEAR_BAR_COALESCE (vka_exec.c): record the deferred outside-clear barrier now, only into the command buffer that carries the pending clears (no-op otherwise)
+void vka_clear_settle_by_barrier(VkCommandBuffer cb);   // the same pending clears, settled by a full barrier the caller is about to record into cb: forget them WITHOUT recording another barrier (vka_barrier_at)
+void vka_clear_flush_img(VkCommandBuffer cb, VkImage img);   // vka_clear_flush, only when a pending coalesced clear names img
 void vka_xp_ts(VkCommandBuffer cb, int site);   // DM_VK_XP_TS experiment (vka_tex.c)
 #define vka_barrier(cb) vka_barrier_at(cb, __FILE_NAME__, __LINE__)   // the site names the step that ends there in DM_VK_GPUPROF's report (vka_gprof.c)
 void vka_barrier_rp_at(VkCommandBuffer cb, int has_color, int has_ds, const char *file, int line);
@@ -490,6 +494,7 @@ void vka_tbuf_pool_untrack(int id);   // forget it (its binding-3 slot was clear
 void vka_tbuf_wrote_pool(void);   // dirties only the tracked binding-3 spans' sampled copies (vka_tbuf_wrote per span; a full dirty only if the tracker overflowed)
 int vka_tbuf_pending(int id, uint8_t dim);           // buffer texture id read as an image of shape dim needs its copy refreshed (outside a render pass: vka_tbuf_refresh)
 void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb);   // copies buffer texture id's guest memory into its image (outside a render pass)
+void vka_tbuf_refresh_many(const int *ids, const uint8_t *dims, int n, VkCommandBuffer cb);   // DM_VK_TBUF_BATCH: refresh several (id,dim)s with one pre-barrier + copies + one post-barrier for the contiguous ones (sparse ones fall back to vka_tbuf_refresh); outside a render pass
 VkImageView vka_tbuf_image_view(int id, uint8_t dim);   // that image's view (after vka_tbuf_refresh); VK_NULL_HANDLE = none
 VkImageView vka_tbuf_image_view_ex(int id, uint8_t dim, uint64_t *serial_out);   // the same, with the timg's unique serial (top bit set: never a vka_img serial) for the bindless slot record
 typedef struct { VkImageView view; uint64_t serial; void *payload; } vka_tbuf_retire;   // one evicted timg awaiting its bindless-slot nulling (vka_tbuf_prune_idle / take / finish below)
@@ -787,6 +792,7 @@ void vka_tex_gw_update(uint64_t dst, uint64_t n, const void *data);
 void vka_tex_gw_opaque(uint64_t dst, uint64_t n);   // bytes the host does not know at recording (shader stores, texture → buffer copies)
 int vka_tex_gw_read(uint64_t addr, uint64_t n, void *out);   // [addr, addr + n) as the GPU sees it now (guest RAM + pending gw_t writes); out NULL = only whether known (no opaque write)
 int vka_tex_gw_pending(uint64_t addr, uint64_t n);           // 0 = none, 1 = pending CPU-known writes, 2 = pending opaque or chained-copy writes
+int vka_tex_gw_hash(uint64_t addr, uint64_t bytes, uint64_t *out_hash, uint64_t *out_head, uint64_t expect_head, int has_expect_head);   // vka_tbuf_hash.h hash of [addr,addr+bytes) as the GPU sees it now: 1 = hashed (*out_hash, *out_head set when non-NULL), 0 = cannot hash (a pending opaque write overlaps, or unreadable), -1 = fast head mismatch; call WITHOUT g_mu
 int vka_tex_gml_take(VkDescriptorBufferInfo *bi);  // a raw global memory write log for one draw or dispatch, read when its submission is done (0 = none free)
 void vka_tex_gw_commit(uint64_t fence);
 void vka_tex_watch_dispatch(uint64_t key);         // DM_VK_NANSCAN: compute shaders by submission, for the storage watch             // the writes recorded since the last commit belong to this submission

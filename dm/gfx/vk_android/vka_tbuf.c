@@ -12,6 +12,7 @@
 #include "vka.h"
 #include "vka_tbuf_align.h"
 #include "vka_tbuf_budget.h"
+#include "vka_tbuf_hash.h"
 #include "../nvn/nvn_dirty.h"
 #include <pthread.h>
 #include <stdatomic.h>
@@ -21,7 +22,14 @@
 
 uint64_t vka_frame(void);
 void vka_mem_describe(uint64_t addr, char *out, size_t n);   // (vka_mem.c, diagnostics)
-enum { ROW = 16384, NVIEW = 4096, NIMG = 4096, TBUF_HASH_MAX = 65536 };
+enum { ROW = 16384, NVIEW = 4096, NIMG = 4096 };
+// The content-hash cap for the unchanged-skip (DM_VK_TBUF_HASH_MAX_KB, live, default 4096 KiB;
+// 64 = the pre-Batch-1 cap, 0 = hashing off). Read per check, like DM_VK_TBUF_HASH below.
+static uint64_t tbuf_hash_max(void) {
+    if (!VKA_ENV("DM_VK_TBUF_HASH", 1)) return 0;
+    int kb = VKA_ENV("DM_VK_TBUF_HASH_MAX_KB", 4096);
+    return kb > 0 ? (uint64_t)kb << 10 : 0;
+}
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_twrote_gen;
@@ -273,7 +281,7 @@ VkBufferView vka_tbuf_null_view(void) {
 }
 
 // ---------- Images of buffer textures ----------
-typedef struct { uint64_t addr, bytes, last, copied_frame, hash, last_copied, srefreshes, dirty_stamp; uint32_t elems, w, h, last_nruns; int id, format, is2d, laid, dirty, hash_ok, sparse, need_clear; VkFormat vfmt; VkImage img; VkDeviceMemory mem; VkImageView v; uint64_t serial, alloc_bytes; } timg;
+typedef struct { uint64_t addr, bytes, last, copied_frame, hash, last_copied, srefreshes, dirty_stamp; uint32_t elems, w, h, last_nruns; int id, format, is2d, laid, dirty, hash_ok, sparse, need_clear; VkFormat vfmt; VkImage img; VkDeviceMemory mem; VkImageView v; uint64_t serial, alloc_bytes; uint64_t head_hash, dirty_fence; } timg;   // head_hash/dirty_fence: the last copy's head hash and the fence its dirtying write was recorded under (vka_tbuf_hash.h skip)
 static timg g_i[NIMG]; static _Atomic int g_ni, g_nsparse;
 static _Atomic uint64_t g_timg_serial = 1;      // next timg serial (tagged with the top bit when made: never a vka_img serial in the bindless slot record)
 static _Atomic uint64_t g_tbuf_cached_bytes;    // timg bytes live in g_i (drops at eviction enqueue, before the GPU fence: the budget loop must not over-evict)
@@ -281,6 +289,7 @@ static _Atomic uint64_t g_tbuf_live_bytes;      // timg bytes whose VkDeviceMemo
 static _Atomic int g_tbuf_live_n;
 uint64_t vka_tbuf_bytes(int *n) { if (n) *n = atomic_load_explicit(&g_tbuf_live_n, memory_order_relaxed); return atomic_load_explicit(&g_tbuf_live_bytes, memory_order_relaxed); }
 static uint64_t g_tb_phys_alias, g_tb_last_fr;
+static uint64_t g_tb_copied, g_tb_skip_clean, g_tb_skip_dirty, g_tb_fast_reject, g_tb_stat_fr;   // refresh/skip accounting (300-frame VLOG in vka_tbuf_pending)
 static void tbuf_sparse_diag_locked(void) {
     static int on = -1; if (on < 0) on = VKA_ENV("DM_VK_VPOOL_DIAG", 0) != 0;
     if (!on || !atomic_load_explicit(&g_nsparse, memory_order_relaxed)) return;
@@ -312,33 +321,25 @@ static void img_link(int slot) {
     if (!g_i_hi || lo < g_i_lo) g_i_lo = lo;
     if (hi > g_i_hi) g_i_hi = hi;
 }
-// Hash of guest bytes [addr, addr + bytes) as the GPU sees them (vka_tex_gw_read). Must be called WITHOUT g_mu held (vka_tex_gw_read locks g_tmu, and gw_add calls vka_tbuf_wrote under g_tmu).
-static int tbuf_hash(uint64_t addr, uint64_t bytes, uint64_t *out) {
-    if (!bytes || bytes > TBUF_HASH_MAX) return 0;
-    static _Thread_local uint8_t tmp[TBUF_HASH_MAX];
-    if (!vka_tex_gw_read(addr, bytes, tmp)) return 0;
-    uint64_t h = 0x9e3779b97f4a7c15ull ^ bytes, w;
-    size_t i = 0;
-    for (; i + 8 <= bytes; i += 8) { memcpy(&w, tmp + i, 8); h ^= w * 0x87c37b91114253d5ull; h = ((h << 31) | (h >> 33)) * 0x4cf5ad432745937full; }
-    if (i < bytes) { w = 0; memcpy(&w, tmp + i, (size_t)(bytes - i)); h ^= w * 0x87c37b91114253d5ull; h = ((h << 31) | (h >> 33)) * 0x4cf5ad432745937full; }
-    *out = h;
-    return 1;
-}
+// Content hashes come from vka_tex_gw_hash (vka_tex.c, vka_tbuf_hash.h mixer): streaming, any size
+// under DM_VK_TBUF_HASH_MAX_KB, with a first+last-64B head hash for fast rejection. Must be called
+// WITHOUT g_mu held (it takes g_tmu, and gw_add calls vka_tbuf_wrote under g_tmu).
 void vka_tbuf_wrote(uint64_t addr, uint64_t n) {
     int ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
     int ntc = atomic_load_explicit(&g_ntcopy, memory_order_relaxed);
     if (!ni && !ntc) return;
     pthread_mutex_lock(&g_mu);
     int hit = 0;
+    uint64_t dfence = vka_fence_last() + 1;   // the submission this write was recorded under (its fence lands at commit; +1 as elsewhere)
     if (g_i_hi && addr < g_i_hi && g_i_lo < addr + n) {
         ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
-        for (int i = 0; i < ni; i++) if (addr < g_i[i].addr + g_i[i].bytes && g_i[i].addr < addr + n) { g_i[i].dirty = 1; g_i[i].hash_ok = 0; hit = 1; }
+        for (int i = 0; i < ni; i++) if (addr < g_i[i].addr + g_i[i].bytes && g_i[i].addr < addr + n) { g_i[i].dirty = 1; if (dfence > g_i[i].dirty_fence) g_i[i].dirty_fence = dfence; hit = 1; }   // hash_ok stays: x->hash still describes the image's contents; the skip checks the fence (DM_VK_TBUF_HASH_DIRTY)
     }
     if (atomic_load_explicit(&g_nsparse, memory_order_relaxed)) {
         ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
         for (int i = 0; i < ni; i++) if (g_i[i].sparse && !(addr < g_i[i].addr + g_i[i].bytes && g_i[i].addr < addr + n)) {
             if (vka_vmap_overlaps_phys(addr, n, g_i[i].addr, g_i[i].addr + g_i[i].bytes)) {
-                g_i[i].dirty = 1; g_i[i].hash_ok = 0; hit = 1; g_tb_phys_alias++;
+                g_i[i].dirty = 1; if (dfence > g_i[i].dirty_fence) g_i[i].dirty_fence = dfence; hit = 1; g_tb_phys_alias++;
             }
         }
     }
@@ -390,8 +391,9 @@ void vka_tbuf_vmap(uint64_t addr, uint64_t n, int unmap) {
     int hit = 0;
     if (g_i_hi && addr < g_i_hi && g_i_lo < addr + n) {
         ni = atomic_load_explicit(&g_ni, memory_order_relaxed);
+        uint64_t dfence = vka_fence_last() + 1;
         for (int i = 0; i < ni; i++) if (addr < g_i[i].addr + g_i[i].bytes && g_i[i].addr < addr + n) {
-            g_i[i].dirty = 1; g_i[i].hash_ok = 0;
+            g_i[i].dirty = 1; if (dfence > g_i[i].dirty_fence) g_i[i].dirty_fence = dfence;
             if (unmap) g_i[i].need_clear = 1;
             hit = 1;
         }
@@ -562,6 +564,11 @@ int vka_tbuf_pending(int id, uint8_t dim) {
     if (!mode) return 0;
     uint32_t ver = vka_tex_id_ver(id);
     uint64_t fr = vka_frame() + 1, wgen = atomic_load_explicit(&g_twrote_gen, memory_order_acquire);   // (+1: never 0, so frame 0 copies are distinguished from uncopied)
+    if (fr >= g_tb_stat_fr + 300) {   // the refresh/skip accounting, every 300 frames
+        g_tb_stat_fr = fr;
+        if (g_tb_copied | g_tb_skip_clean | g_tb_skip_dirty | g_tb_fast_reject) VLOG("tbuf refreshes: %llu copied, %llu skipped (clean %llu, dirty %llu, fast-reject %llu; DM_VK_TBUF_HASH_MAX_KB/DM_VK_TBUF_HASH_DIRTY/DM_VK_TBUF_BATCH)", (unsigned long long)g_tb_copied, (unsigned long long)(g_tb_skip_clean + g_tb_skip_dirty), (unsigned long long)g_tb_skip_clean, (unsigned long long)g_tb_skip_dirty, (unsigned long long)g_tb_fast_reject);
+        g_tb_copied = g_tb_skip_clean = g_tb_skip_dirty = g_tb_fast_reject = 0;
+    }
     tpm_ent *pm = &g_tpm[((uint32_t)id * 7u + dim) & 255u];
     if (pm->id == id && pm->dim == dim && pm->mode == mode && pm->ver == ver && pm->fr == fr && pm->wgen == wgen) return 0;
     tb_t t; int is2d;
@@ -588,16 +595,22 @@ int vka_tbuf_pending(int id, uint8_t dim) {
         *pm = (tpm_ent){id, mode, dim, ver, fr, wgen};
         return 0;
     }
-    int can_hash = !x->dirty && x->laid && x->hash_ok && t.bytes <= TBUF_HASH_MAX && VKA_ENV("DM_VK_TBUF_HASH", 1);
-    uint64_t old_hash = x->hash;
+    // Skip the per-frame GPU copy (and any render-pass break it forces) when the bytes provably match the
+    // copy in the image: clean expiry by hash equality, and — DM_VK_TBUF_HASH_DIRTY — a dirty copy whose
+    // write has landed (vktb_can_skip_refresh's fence rule; the hash itself refuses pending opaques).
+    int t_dirty = x->dirty, t_laid = x->laid, t_hok = x->hash_ok;
+    uint64_t dfr = x->dirty_fence, old_hash = x->hash, old_head = x->head_hash;
     pthread_mutex_unlock(&g_mu);
-    if (can_hash) {   // skip the per-frame GPU copy and render-pass break when neither CPU nor GPU changed the buffer's bytes
-        uint64_t h = 0;
-        if (tbuf_hash(t.addr, t.bytes, &h) && h == old_hash) {
+    if (vktb_can_skip_refresh(t_dirty, dfr, vka_done(), t_laid, t_hok, t.bytes, tbuf_hash_max(), VKA_ENV("DM_VK_TBUF_HASH_DIRTY", 1) != 0)) {
+        uint64_t h = 0, hh = 0;
+        int rc = vka_tex_gw_hash(t.addr, t.bytes, &h, &hh, old_head, t.bytes > 4096);
+        if (rc < 0) g_tb_fast_reject++;
+        else if (rc == 1 && h == old_hash) {
             pthread_mutex_lock(&g_mu);
             x = img_find(&t, is2d, vfmt);
-            if (x && !x->dirty && x->hash_ok && x->hash == old_hash) {
-                x->copied_frame = fr; x->last = fr;
+            if (x && x->laid && x->hash_ok && x->hash == old_hash && atomic_load_explicit(&g_twrote_gen, memory_order_acquire) == wgen && (!x->dirty || vka_done() >= x->dirty_fence)) {
+                if (x->dirty) g_tb_skip_dirty++; else g_tb_skip_clean++;
+                x->dirty = 0; x->copied_frame = fr; x->last = fr;
                 pthread_mutex_unlock(&g_mu);
                 *pm = (tpm_ent){id, mode, dim, ver, fr, wgen};
                 return 0;
@@ -612,12 +625,13 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
     if (!cb || !tb_of(id, &t)) return;
     if (!shape(dim, &is2d)) { VRED_ONCE("buffer texture ID %d read as an image of shape %#x (not 1D or 2D): not bound", id, dim); return; }
     VkFormat vfmt = tbuf_view_fmt(t.f.view, dim);
-    uint64_t h = 0;
-    int hok = t.bytes <= TBUF_HASH_MAX && VKA_ENV("DM_VK_TBUF_HASH", 1) && tbuf_hash(t.addr, t.bytes, &h);
+    uint64_t h = 0, hh = 0, hmax = tbuf_hash_max();
+    int hok = t.bytes <= hmax && vka_tex_gw_hash(t.addr, t.bytes, &h, &hh, 0, 0) == 1;   // 0 when over the cap, hashing is off, or a pending opaque write prevents hashing (the copy below still reads the landed bytes)
     pthread_mutex_lock(&g_mu);
     timg *x = img_find(&t, is2d, vfmt); if (!x) x = img_make(&t, is2d, vfmt);
     uint64_t fr = vka_frame() + 1;   // (+1: never 0)
     if (!x || (x->copied_frame == fr && !x->dirty)) { pthread_mutex_unlock(&g_mu); return; }
+    if (x->dirty && vka_done() < x->dirty_fence) { hok = 0; h = 0; hh = 0; }   // DM_VK_TBUF_HASH_DIRTY safety: binding-3 pool writes (vka_tbuf_wrote_pool) create no gw entry, so the CPU hash above may have read pre-write RAM while the GPU write is in flight — never store a hash that does not describe the image (the copy itself still reads the landed bytes)
     int cpu_inc = 0; uint64_t old_stamp = 0;
     if (x->sparse && x->copied_frame && !x->dirty) {
         uint64_t dnow = nvn_dirty_now();
@@ -649,7 +663,7 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
         } else rg[nr++] = (VkBufferImageCopy){off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {x->w, 1, 1}};
         vk.vkCmdCopyBufferToImage(cb, buf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
         vka_barrier(cb);   // the copy before the reads
-        x->copied_frame = fr; x->dirty = 0; x->need_clear = 0; x->last = fr; x->hash = h; x->hash_ok = hok;
+        x->copied_frame = fr; x->dirty = 0; x->need_clear = 0; x->last = fr; x->hash = h; x->head_hash = hh; x->hash_ok = hok; g_tb_copied++;
         static int noted; if (!noted++) VLOG("buffer textures: read as %s images, copied from guest memory on the GPU at their first use in a frame and after GPU writes (first: texture ID %d, %u elements, VkFormat %d)",
                                              is2d ? "2D (16384-texel rows)" : "1D", id, t.elems, t.f.vk);
         pthread_mutex_unlock(&g_mu);
@@ -736,14 +750,96 @@ void vka_tbuf_refresh(int id, uint8_t dim, VkCommandBuffer cb) {
         }
     }
     if (did_bar) vka_barrier(cb);   // all copies before shader reads
-    x->copied_frame = fr; x->dirty = 0; x->last = fr; x->hash = 0; x->hash_ok = 0; x->dirty_stamp = new_stamp;
-    if (nruns) { x->last_nruns = nruns; x->last_copied = copied; x->srefreshes++; }
+    x->copied_frame = fr; x->dirty = 0; x->last = fr; x->hash = 0; x->head_hash = 0; x->hash_ok = 0; x->dirty_stamp = new_stamp;   // sparse copies carry no content hash (their dirty stamp is the proof)
+    if (nruns) { x->last_nruns = nruns; x->last_copied = copied; x->srefreshes++; g_tb_copied++; }
     static int snoted; if (nruns && !snoted++) VLOG("buffer textures: sparse/fragmented virtual-pool copy (%s image; first: texture ID %d, %u runs, %.1f / %.1f MiB mapped)",
                                                     is2d ? "2D" : "1D", id, nruns, copied / 1048576.0, bytes / 1048576.0);
     pthread_mutex_unlock(&g_mu);
     // Write-protect the copied backing physical runs outside g_mu so future CPU streaming writes into already-mapped pages are caught via nvn_dirty_since
     for (uint32_t k = 0; k < npr; k++) nvn_dirty_protect((const void *)(uintptr_t)pr[k].addr, (size_t)pr[k].len);
     if (pr != pr_stk) free(pr);
+}
+// DM_VK_TBUF_BATCH (live, default 1): refresh several buffer textures with one pre-barrier and one
+// post-barrier instead of two full barriers per copy (the copies are independent images; the barriers
+// only order them against the work before and the reads after). Contiguous single-run timgs batch;
+// sparse/multi-run ones and every degenerate case fall back to vka_tbuf_refresh one by one.
+void vka_tbuf_refresh_many(const int *ids, const uint8_t *dims, int n, VkCommandBuffer cb) {
+    if (!cb || n <= 0) return;
+    if (!VKA_ENV("DM_VK_TBUF_BATCH", 1) || n == 1 || n > 64) { for (int i = 0; i < n; i++) vka_tbuf_refresh(ids[i], dims[i], cb); return; }
+    typedef struct { int id; uint8_t dim; tb_t t; int is2d; VkFormat vfmt; uint64_t h, hh; int hok; timg *x; uint64_t bytes; VkBuffer buf; VkDeviceSize off; } rment;
+    rment ent[64];
+    int fb_ids[64];
+    uint8_t fb_dims[64];
+    int ne = 0, nfb = 0;
+    for (int i = 0; i < n; i++) {
+        int id = ids[i];
+        uint8_t dim = dims[i];
+        int dup = 0;
+        for (int j = 0; j < ne; j++) if (ent[j].id == id && ent[j].dim == dim) { dup = 1; break; }
+        if (dup) continue;
+        rment *e = &ent[ne];
+        memset(e, 0, sizeof *e);
+        e->id = id;
+        e->dim = dim;
+        if (!shape(dim, &e->is2d) || !tb_of(id, &e->t)) continue;   // refresh would refuse it too (logged there for shape)
+        e->vfmt = tbuf_view_fmt(e->t.f.view, dim);
+        if (e->t.bytes <= tbuf_hash_max()) e->hok = vka_tex_gw_hash(e->t.addr, e->t.bytes, &e->h, &e->hh, 0, 0) == 1;
+        ne++;
+    }
+    uint64_t fr = vka_frame() + 1;
+    int ncontig = 0;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < ne; i++) {
+        rment *e = &ent[i];
+        timg *x = img_find(&e->t, e->is2d, e->vfmt);
+        if (!x) x = img_make(&e->t, e->is2d, e->vfmt);
+        if (!x || (x->copied_frame == fr && !x->dirty)) continue;   // made/being-made elsewhere, or already current this frame
+        uint64_t bytes = (e->is2d ? e->t.elems : x->w) * e->t.f.bpb;
+        VkBuffer buf;
+        VkDeviceSize off = 0;
+        if (x->sparse || vka_addr_run(e->t.addr, bytes, &buf, &off) != bytes || (e->t.f.bpb && off % e->t.f.bpb)) { fb_ids[nfb] = e->id; fb_dims[nfb] = e->dim; nfb++; continue; }
+        e->x = x;
+        e->bytes = bytes;
+        e->buf = buf;
+        e->off = off;
+        ncontig++;
+    }
+    if (ncontig < 2) {   // nothing to batch: refresh the collected set one by one (fallbacks are a subset of ent[])
+        pthread_mutex_unlock(&g_mu);
+        for (int i = 0; i < ne; i++) vka_tbuf_refresh(ent[i].id, ent[i].dim, cb);
+        return;
+    }
+    vka_barrier(cb);   // the work recorded before (stores into the memory) before the copies read it
+    for (int i = 0; i < ne; i++) {
+        rment *e = &ent[i];
+        if (!e->x) continue;
+        timg *x = img_find(&e->t, e->is2d, e->vfmt);
+        if (x != e->x || (x->copied_frame == fr && !x->dirty)) {   // evicted/reused or refreshed meanwhile: the single path re-finds it
+            fb_ids[nfb] = e->id; fb_dims[nfb] = e->dim; nfb++;
+            continue;
+        }
+        if (!x->laid) {
+            VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = 0, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                      .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = x->img,
+                                      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+            x->laid = 1;
+        }
+        VkBufferImageCopy rg[2];
+        uint32_t nr = 0;
+        if (e->is2d) {
+            uint32_t full = e->t.elems / ROW, rem = e->t.elems % ROW;
+            if (full) rg[nr++] = (VkBufferImageCopy){e->off, ROW, full, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {ROW, full, 1}};
+            if (rem) rg[nr++] = (VkBufferImageCopy){e->off + (VkDeviceSize)full * ROW * e->t.f.bpb, rem, 1, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, (int32_t)full, 0}, {rem, 1, 1}};
+        } else rg[nr++] = (VkBufferImageCopy){e->off, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {x->w, 1, 1}};
+        vk.vkCmdCopyBufferToImage(cb, e->buf, x->img, VK_IMAGE_LAYOUT_GENERAL, nr, rg);
+        if (x->dirty && vka_done() < x->dirty_fence) { e->hok = 0; e->h = 0; e->hh = 0; }   // same in-flight guard as vka_tbuf_refresh: never store a hash that does not describe the image
+        x->copied_frame = fr; x->dirty = 0; x->need_clear = 0; x->last = fr; x->hash = e->h; x->head_hash = e->hh; x->hash_ok = e->hok;
+        g_tb_copied++;
+    }
+    vka_barrier(cb);   // the copies before the reads
+    pthread_mutex_unlock(&g_mu);
+    for (int i = 0; i < nfb; i++) vka_tbuf_refresh(fb_ids[i], fb_dims[i], cb);
 }
 VkImageView vka_tbuf_image_view_ex(int id, uint8_t dim, uint64_t *serial_out) {
     if (serial_out) *serial_out = 0;
