@@ -29,16 +29,20 @@ static inline uint64_t vktb_budget_override_mb(int mb) {
     return mb > 0 ? (uint64_t)(uint32_t)mb * VKTB_MIB : 0;
 }
 // The best victim among n entries (lasts[i] = the frame each was last copied/used, 0 = never: evicted first;
-// bytes[i] = its allocation, 0 = an empty slot, skipped), or -1 when none may go. Without allow_ws the working set
-// (last >= cur_frame, or used < VKTB_MIN_AGE frames ago) is skipped. Oldest last wins; ties go to the larger entry.
-static inline int vktb_pick_victim(const uint64_t *lasts, const uint64_t *bytes, int n, uint64_t cur_frame, int allow_ws) {
+// bytes[i] = its allocation, 0 = an empty slot, skipped), or -1 when none may go. Entries used within
+// min_age frames (last >= cur_frame, or cur_frame - last < min_age) are skipped when min_age > 0.
+// Oldest last wins; ties go to the larger entry.
+static inline int vktb_pick_victim_min_age(const uint64_t *lasts, const uint64_t *bytes, int n, uint64_t cur_frame, uint64_t min_age) {
     if (!lasts || !bytes || n <= 0) return -1;
     int best = -1;
     for (int i = 0; i < n; i++) {
         if (!bytes[i]) continue;   // an empty slot
-        if (!allow_ws && lasts[i] && (lasts[i] >= cur_frame || (cur_frame > lasts[i] && cur_frame - lasts[i] < (uint64_t)VKTB_MIN_AGE))) continue;
+        if (min_age && lasts[i] && (lasts[i] >= cur_frame || (cur_frame > lasts[i] && cur_frame - lasts[i] < min_age))) continue;
         if (best < 0 || lasts[i] < lasts[best] || (lasts[i] == lasts[best] && bytes[i] > bytes[best])) best = i;
     }
     return best;
+}
+static inline int vktb_pick_victim(const uint64_t *lasts, const uint64_t *bytes, int n, uint64_t cur_frame, int allow_ws) {
+    return vktb_pick_victim_min_age(lasts, bytes, n, cur_frame, allow_ws ? 0 : (uint64_t)VKTB_MIN_AGE);
 }
 #endif
