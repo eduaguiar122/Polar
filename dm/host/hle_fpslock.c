@@ -427,9 +427,20 @@ static void mouse_perf_tick(void) {
         }
     }
     int32_t rp_id = 0;
-    if (!rd(qlev + 0x100, &rp_id, sizeof rp_id) || !rp_id) return;
+    rd(qlev + 0x100, &rp_id, sizeof rp_id);
+    if (!rp_id) {
+        // When QualitySettings.renderPipeline is null, Unity falls back to GraphicsSettings.defaultRenderPipeline ([main+0xd41da50]+0xa4).
+        uint64_t gs = 0;
+        if (rd((uint64_t)(uintptr_t)(uq.base + 0xd41da50), &gs, sizeof gs) && gs)
+            rd(gs + 0xa4, &rp_id, sizeof rp_id);
+    }
+    if (!rp_id) return;
     uint64_t urp = mouse_id_to_managed(uq.base, rp_id);
-    if (!urp) return;
+    if (!urp) {
+        static int miss_log;
+        if (!miss_log++) LOG("main: MOUSE perf=%d: renderPipeline id %d not resolved yet", mode, rp_id);
+        return;
+    }
     float rs = 0, want_rs = mode >= 2 ? 0.60f : 0.72f;
     if (rd(urp + 0x68, &rs, sizeof rs) && rs >= 0.1f && rs <= 2.0f && rs > want_rs + 0.001f) {
         float *p = (float *)(uintptr_t)(urp + 0x68);

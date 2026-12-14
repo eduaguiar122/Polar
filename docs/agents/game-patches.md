@@ -681,7 +681,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - host [mouse_wide.c:20](../../dm/host/android/mouse_wide.c#L20): build check
   - host [hle_fpslock.c:101](../../dm/host/hle_fpslock.c#L101): engine frame limit set to fps_target: Unity targetFrameRate
   - host [hle_fpslock.c:414](../../dm/host/hle_fpslock.c#L414): build check
-  - host [hle_fpslock.c:511](../../dm/host/hle_fpslock.c#L511): build check
+  - host [hle_fpslock.c:522](../../dm/host/hle_fpslock.c#L522): build check
 
 ### NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
 
