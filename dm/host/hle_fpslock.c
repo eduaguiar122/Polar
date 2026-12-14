@@ -382,10 +382,19 @@ static uint64_t mouse_id_to_managed(uint8_t *mbase, int32_t id) {
         if (!rd(ent, &etag, sizeof etag)) return 0;
         if (etag == 0xffffffffu) return 0;
         if (etag == tag && rd(ent + 8, &eid, sizeof eid) && eid == id) {
-            uint64_t nat = 0, man = 0;
+            uint64_t nat = 0, slot = 0, raw = 0;
             if (!rd(ent + 16, &nat, sizeof nat) || !nat) return 0;
-            if (!rd(nat + 24, &man, sizeof man)) return 0;
-            return man;
+            // Unity 6000.3 IL2CPP (main+0xdaace0, il2cpp_gchandle_get_target main+0xa41c20, reveal main+0xa415b0):
+            // [nat+24] is a GCHandle slot. If bit 0 is clear, *[slot] is Il2CppObject*; if bit 0 is set,
+            // bucket type at [(slot & ~0x1fff)+32] <= 1 (weak) stores Boehm-disguised ~ptr at *(slot & ~7).
+            if (!rd(nat + 24, &slot, sizeof slot) || !slot) return 0;
+            if (!rd(slot & ~7ull, &raw, sizeof raw) || !raw) return 0;
+            if (slot & 1ull) {
+                uint8_t htype = 0xff;
+                if (!rd((slot & ~0x1fffull) + 32, &htype, 1) || htype > 3) return 0;
+                if (htype <= 1) return ~raw;
+            }
+            return raw;
         }
         slot = (slot + step) & mask;
         step += 8u;
@@ -441,6 +450,12 @@ static void mouse_perf_tick(void) {
         static int miss_log;
         if (!miss_log++) LOG("main: MOUSE perf=%d: renderPipeline id %d not resolved yet", mode, rp_id);
         return;
+    }
+    if (!logged) {
+        float rs0 = 0; int32_t sh0 = 0, c0 = 0; uint64_t rl0 = 0;
+        rd(urp + 0x68, &rs0, sizeof rs0); rd(urp + 0xa0, &sh0, sizeof sh0); rd(urp + 0xc8, &c0, sizeof c0); rd(urp + 0x48, &rl0, sizeof rl0);
+        LOG("main: MOUSE perf=%d: URP asset id=%d obj=%#llx (renderScale=%.3f, mainShadow=%d, cascades=%d, rlist=%#llx)",
+            mode, rp_id, (unsigned long long)urp, rs0, sh0, c0, (unsigned long long)rl0);
     }
     float rs = 0, want_rs = mode >= 2 ? 0.60f : 0.72f;
     if (rd(urp + 0x68, &rs, sizeof rs) && rs >= 0.1f && rs <= 2.0f && rs > want_rs + 0.001f) {
