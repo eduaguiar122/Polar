@@ -5397,6 +5397,53 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     }
     nvn_pool_use(0);   // (write_tex takes it again for each ID, after letting g_tmu go: never twice on one thread)
     if (!g_set) { g_ntd = g_nsd = 0; if (g_tdflag) memset(g_tdflag, 0, (size_t)TREG_ID_LIMIT); if (g_sdflag) memset(g_sdflag, 0, 4096 * 4); pthread_mutex_unlock(&g_tmu); if (ntret) vka_tbuf_finish_retired(tret, ntret); return; }   // (no bindless set: no slot names a retired view; the +1 fence still protects recorded work)
+    // DM_VK_TBUF_BATCH: pre-refresh all pending TEX_POOL buffer textures in g_tdirty under batched
+    // vka_tbuf_refresh_many() calls (one pre/post barrier per 64 copies instead of two full barriers per copy in write_tex).
+    if (cb && g_ntd > 1 && VKA_ENV("DM_VK_TBUF_BATCH", 1)) {
+        int stk_id[256]; uint8_t stk_dim[256];
+        int *tb_ids = stk_id; uint8_t *tb_dims = stk_dim;
+        int ntb = 0, tb_cap = 256, tb_full = 0;
+        int eager_all = VKA_ENV("DM_VK_EAGER_TEX", 0) != 0;
+        int pool_flt = VKA_ENV("DM_VK_POOL_TBUF_FLOAT", 1) != 0;
+        for (int k = 0; k < g_ntd && !tb_full; k++) {
+            int id = g_tdirty[k];
+            if (id <= 0 || id >= (int)g_ntex_slots) continue;
+            treg_ent *te = treg_ptr(id);
+            if (!te || te->img || !te->t.serial) continue;
+            int tgt = te->has_v && te->v.set_target ? te->v.target : te->t.d.target;
+            if (tgt != NVN_TEXTURE_TARGET_BUFFER || treg_dead(id, te)) continue;
+            if (!eager_all && g_pfb_st && !(g_pfb_st[id] & (PFB_WANT | PFB_TBUF_REF))) continue;
+            uint8_t dim = 1u;
+            if (!pool_flt) {
+                vka_fmt tf;
+                if (vka_fmt_of(te->has_v && te->v.set_format ? te->v.format : te->t.d.format, &tf))
+                    dim = (uint8_t)(1u | (tf.kind == 2 ? DMSH_VK_DIM_SINT : tf.kind == 1 ? DMSH_VK_DIM_UINT : 0));
+            }
+            if (ntb == tb_cap) {
+                int nc = tb_cap * 2;
+                int *ni = tb_ids == stk_id ? malloc((size_t)nc * sizeof *ni) : realloc(tb_ids, (size_t)nc * sizeof *ni);
+                uint8_t *nd = ni ? (tb_dims == stk_dim ? malloc((size_t)nc * sizeof *nd) : realloc(tb_dims, (size_t)nc * sizeof *nd)) : NULL;
+                if (!ni || !nd) { if (ni && tb_ids != stk_id) tb_ids = ni; else if (ni && tb_ids == stk_id) free(ni); tb_full = 1; break; }
+                if (tb_ids == stk_id) memcpy(ni, stk_id, (size_t)ntb * sizeof *ni);
+                if (tb_dims == stk_dim) memcpy(nd, stk_dim, (size_t)ntb * sizeof *nd);
+                tb_ids = ni; tb_dims = nd; tb_cap = nc;
+            }
+            tb_ids[ntb] = id; tb_dims[ntb] = dim; ntb++;
+        }
+        if (ntb > 1) {
+            pthread_mutex_unlock(&g_tmu);
+            int p_ids[64]; uint8_t p_dims[64]; int np = 0;
+            for (int i = 0; i < ntb; i++) {
+                if (!vka_tbuf_pending(tb_ids[i], tb_dims[i])) continue;
+                p_ids[np] = tb_ids[i]; p_dims[np] = tb_dims[i]; np++;
+                if (np == 64) { vka_tbuf_refresh_many(p_ids, p_dims, np, cb); np = 0; }
+            }
+            if (np) vka_tbuf_refresh_many(p_ids, p_dims, np, cb);
+            pthread_mutex_lock(&g_tmu);
+        }
+        if (tb_ids != stk_id) free(tb_ids);
+        if (tb_dims != stk_dim) free(tb_dims);
+    }
     enum { BATCH = 64 }; VkWriteDescriptorSet w[BATCH]; VkDescriptorImageInfo ii[BATCH]; VkBufferView bv[BATCH]; int nw = 0;
     for (int k = 0; k < g_ntd; k++) {
         int id = g_tdirty[k]; g_tdflag[id] = 0;
