@@ -108,12 +108,30 @@ def base_of(word, text_end, r, t):
         if not s <= b < t and (x := branch_target(word(b), b)) is not None and s < x <= t: return None
     return adrp_page(u, s) + (lo or 0)
 
+def _is_cvar_ctor(word, text_end, fn):
+    """True when fn is an out-of-line TAutoConsoleVariable<T> constructor (UE 5.5/5.6: this=x0, flags=w1, name=x2, &default=x3, help=x4):
+    saves x0 into a callee-saved register xR, makes two blr calls (RegisterConsoleVariable and AsVariable*), and stores x0 into [xR, #0x10]."""
+    if fn is None or not (0 <= fn < text_end and fn % 4 == 0): return False
+    saved, blrs = set(), 0
+    for p in range(fn, min(text_end, fn + 0x100), 4):
+        u = word(p)
+        if u == RET: break
+        if (u & 0xFFE0FFE0) == 0xAA0003E0:   # mov xD, xS
+            d, s = u & 31, (u >> 16) & 31
+            if s == 0 and 19 <= d <= 28 and blrs == 0: saved.add(d)
+        elif (u & 0xFFFFFC1F) == 0xD63F0000:   # blr
+            blrs += 1
+        elif blrs >= 2 and (u & 0xFFFFFC1F) == 0xF9000800 and ((u >> 5) & 31) in saved:   # str x0, [xR, #0x10]
+            return True
+    return False
+
 def registered_at(word, text_end, j, data_off=0):
-    """The object registered under the name whose reference ends at byte offset j (add x1, the name, of the registration's call), or None. Returns (offset, is_ref): is_ref=False for
-    TAutoConsoleVariable (str x0, [xN, #0x10] after blr, or UE 4.18 bl constructor / inlined constructor), is_ref=True for FAutoConsoleVariableRef (blr with x2 = &global_var >= data_off
+    """The object registered under the name whose reference ends at byte offset j (add x1 or x2, the name, of the registration's call), or None. Returns (offset, is_ref): is_ref=False for
+    TAutoConsoleVariable (str x0, [xN, #0x10] after blr, or UE 4.18 / UE 5.5-5.6 bl constructor / inlined constructor), is_ref=True for FAutoConsoleVariableRef (blr with x2 = &global_var >= data_off
     and no str x0, [xN, #0x10]). Anything else (a lookup by name, a log line) is no registration"""
-    if not (name_add := add_imm(word(j))) or name_add[0] != 1: return None
-    val, name, registered, ref_addr = {}, False, False, None   # val: register → address made by adrp + add (or copied by mov); name: x1 holds the name; ref_addr: x2 at registration (FAutoConsoleVariableRef)
+    if not (name_add := add_imm(word(j))) or name_add[0] not in (1, 2): return None
+    name_reg = name_add[0]
+    val, name, registered, ref_addr = {}, False, False, None   # val: register → address made by adrp + add (or copied by mov); name: x1/x2 holds the name; ref_addr: x2 at registration (FAutoConsoleVariableRef)
     stored, after = set(), 0                   # stored: (xN, offset) of the 64-bit stores since the registration; after: the calls since it
     for t in range(max(0, j - 64), min(text_end, j + 192), 4):
         u = word(t)
@@ -122,7 +140,10 @@ def registered_at(word, text_end, j, data_off=0):
         if call:
             if not registered:
                 if not name: return None
-                if u >> 26 == 0x25: return (val[0], False) if 0 in val else None                      # the variable's constructor
+                if u >> 26 == 0x25:                                                                    # the variable's constructor
+                    if name_reg == 2 and not _is_cvar_ctor(word, text_end, branch_target(u, t)): return None
+                    return (val[0], False) if 0 in val else None
+                if name_reg != 1: return None
                 ref_addr = val.get(2)
                 registered = True
             else: after += 1
@@ -141,13 +162,17 @@ def registered_at(word, text_end, j, data_off=0):
         if is_adrp(u):
             if registered and d == 1: break                                                            # the next variable's name
             v = adrp_page(u, t)
-        elif a: v = val[a[1]] + a[2] if a[1] in val else None
+        elif a:
+            if a[1] in val: v = val[a[1]] + a[2]
+            elif not registered and a[0] == 0 and 19 <= a[1] <= 28:
+                b = base_of(word, text_end, a[1], t)
+                if b is not None: v = b + a[2]
         elif (u & 0xFFE0FFE0) == 0xAA0003E0: v = val.get((u >> 16) & 31)                               # mov xD, xS
         elif (u & 0x0A000000) == 0x08000000:                                                          # loads and stores
             if not (u >> 22) & 1: continue                                                             # a store writes no register
             if (u & 0x3A000000) == 0x28000000: val.pop((u >> 10) & 31, None)                          # ldp: its second register too
         elif (u & 0x1C000000) == 0x14000000: continue                                                 # branches, system instructions
-        if d == 1: name = t == j
+        if d == name_reg: name = t == j
         if v is None: val.pop(d, None)
         else: val[d] = v
     if registered and data_off and ref_addr is not None and ref_addr >= data_off:

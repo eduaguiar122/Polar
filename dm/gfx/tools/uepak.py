@@ -45,7 +45,7 @@
 #        uepak.py job <RomFS> <main NSO> <work dir> [<Mac host> <rewritten modules>]   the shader code archives of every pak, and an Oodle job of their Oodle-compressed shaders (LZ4 ones
 #                                                                       decoded at once); IoStore shader libraries (UE 5.6) decoded at once through the game's Oodle in the host (OodleHost)
 #        uepak.py finish <work dir> <out dir>                           after the host has run the job: the archives with every shader decoded
-import ctypes, json, os, re, struct, sys
+import ctypes, json, os, posixpath, re, struct, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
 
@@ -206,7 +206,7 @@ class OodleHost:
         try:
             self.p.stdin.write(struct.pack('<QQ', len(comp), n)); self.p.stdin.write(comp); self.p.stdin.flush()
             got = struct.unpack('<Q', self.p.stdout.read(8))[0]
-        except (BrokenPipeError, struct.error): got = None
+        except (OSError, struct.error): got = None
         if got != n:
             self.err.seek(0)
             raise ValueError(f'the game\'s Oodle in the Mac host failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + self.err.read().decode(errors='replace')[-3000:])
@@ -214,7 +214,8 @@ class OodleHost:
         return self.p.stdout.read(n)
     def close(self):
         if self.p.poll() is None:
-            self.p.stdin.close()
+            try: self.p.stdin.close()
+            except OSError: pass
             try: self.p.wait(10)
             except Exception: self.p.kill()
 
@@ -566,7 +567,7 @@ class Toc:
             if sib != none: todo.append((sib, at))
             if child != none: todo.append((child, here))
             while f != none: nm, f, chunk = files[f]; out[chunk] = here + strs[nm]
-        return {c: re.sub(r'^(\.\./)+', '', os.path.normpath(mount + v)) for c, v in out.items()}
+        return {c: re.sub(r'^(\.\./)+', '', posixpath.normpath(mount + v)) for c, v in out.items()}
     def ucas(self, part):
         if part not in self.files: self.files[part] = open(self.path[:-5] + ('.ucas' if not part else f'_s{part}.ucas'), 'rb')
         return self.files[part]
