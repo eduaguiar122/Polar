@@ -3,7 +3,7 @@ name: build-apk-experiment
 
 on:
   push:
-    branches: [experimental/performance]
+    branches: [experimental/fixes]
   workflow_dispatch:
 
 permissions:
