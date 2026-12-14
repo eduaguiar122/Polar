@@ -42,6 +42,9 @@ NAMES = (
     'r.ParallelShadows', 'r.ContactShadows',
     'r.CompileShadersForDevelopment', 'r.UniformBufferPooling',
     'r.RayTracing', 'r.AllowStaticLighting',
+    'fx.Niagara.QualityLevel', 'fx.NiagaraGlobalSpawnCountScale',
+    'fx.MaxNiagaraGPUParticlesSpawnPerFrame', 'fx.NiagaraAllowGPUParticles',
+    'fx.NiagaraAllowComputeShaders',
 )
 RET = 0xD65F03C0
 
@@ -105,16 +108,12 @@ def base_of(word, text_end, r, t):
         if not s <= b < t and (x := branch_target(word(b), b)) is not None and s < x <= t: return None
     return adrp_page(u, s) + (lo or 0)
 
-def registered_at(word, text_end, j):
-    """The object registered under the name whose reference ends at byte offset j (add x1, the name, of the registration's call), or None. The first call after it, with the name still in
-    x1, decides: a bl with x0 an address made by adrp + add is the variable's constructor (UE 4.18: TAutoConsoleVariable's, which registers it), and x0 is the object; a blr is
-    IConsoleManager's register call (UE 4.2x and 5), and the object is the address made by adrp + add that the value pointer it returns is then stored into, str x0, [xN, #0x10] (UE 5
-    calls a base constructor between the two). UE 4.18 also inlines that constructor into a long static initializer, addressing every object from one page base made far before the
-    name (OCTOPATH TRAVELER: str xV, [x22, #k] the vtable, then, after the call that returns the value pointer, str x0, [x22, #k + 0x10]); the object is then base_of(x22) + k.
-    Anything else (a lookup by name, a log line) is no registration. Registers are followed from the last call or branch before the name (UE 4.18 loads the object first); those a call
-    or a load overwrites are forgotten, and an adrp x1 after the registration (the next variable's name) ends the search"""
+def registered_at(word, text_end, j, data_off=0):
+    """The object registered under the name whose reference ends at byte offset j (add x1, the name, of the registration's call), or None. Returns (offset, is_ref): is_ref=False for
+    TAutoConsoleVariable (str x0, [xN, #0x10] after blr, or UE 4.18 bl constructor / inlined constructor), is_ref=True for FAutoConsoleVariableRef (blr with x2 = &global_var >= data_off
+    and no str x0, [xN, #0x10]). Anything else (a lookup by name, a log line) is no registration"""
     if not (name_add := add_imm(word(j))) or name_add[0] != 1: return None
-    val, name, registered = {}, False, False   # val: register → address made by adrp + add (or copied by mov); name: x1 holds the name
+    val, name, registered, ref_addr = {}, False, False, None   # val: register → address made by adrp + add (or copied by mov); name: x1 holds the name; ref_addr: x2 at registration (FAutoConsoleVariableRef)
     stored, after = set(), 0                   # stored: (xN, offset) of the 64-bit stores since the registration; after: the calls since it
     for t in range(max(0, j - 64), min(text_end, j + 192), 4):
         u = word(t)
@@ -123,7 +122,8 @@ def registered_at(word, text_end, j):
         if call:
             if not registered:
                 if not name: return None
-                if u >> 26 == 0x25: return val.get(0)                                                  # the variable's constructor
+                if u >> 26 == 0x25: return (val[0], False) if 0 in val else None                      # the variable's constructor
+                ref_addr = val.get(2)
                 registered = True
             else: after += 1
             for r in range(19): val.pop(r, None)                                                       # what the call may overwrite
@@ -132,9 +132,10 @@ def registered_at(word, text_end, j):
         if (u & 0xFC000000) == 0x14000000 or u == RET: break                                          # b, ret: the constructor ended
         if registered and (u & 0xFFC00000) == 0xF9000000:                                              # str xT, [xN, #k]
             n, k = (u >> 5) & 31, ((u >> 10) & 0xFFF) * 8
-            if u & 31 == 0 and k == 0x10 and n in val: return val[n]                                   # str x0, [xN, #0x10]
+            if u & 31 == 0 and k == 0x10 and n in val: return (val[n], False)                         # str x0, [xN, #0x10]
             if u & 31 == 0 and after and n not in val and (n, k - 0x10) in stored:                     # the inlined constructor
-                return None if (b := base_of(word, text_end, n, t)) is None else b + k - 0x10
+                b = base_of(word, text_end, n, t)
+                return None if b is None else (b + k - 0x10, False)
             stored.add((n, k)); continue
         a, d, v = add_imm(u), u & 31, None   # d: the register the instruction writes, v: the address it then holds (None: unknown)
         if is_adrp(u):
@@ -149,10 +150,12 @@ def registered_at(word, text_end, j):
         if d == 1: name = t == j
         if v is None: val.pop(d, None)
         else: val[d] = v
+    if registered and data_off and ref_addr is not None and ref_addr >= data_off:
+        return (ref_addr, True)
     return None
 
 def find(img, text_end, ro_off, data_off, name):
-    """(main's offset of the TAutoConsoleVariable registered under name, reason), or (None, why not); why starts '[RED] ' when the name is registered at more than one object"""
+    """(main's offset of the TAutoConsoleVariable registered under name, or (offset, True) for FAutoConsoleVariableRef, reason), or (None, why not); why starts '[RED] ' when the name is registered at more than one object"""
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     objs = set()
     for z in (2, 4):   # TCHAR: UTF-16 (UE 4.2x and 5), UTF-32 (older Switch builds)
@@ -170,12 +173,13 @@ def find(img, text_end, ro_off, data_off, name):
                     a = add_imm(word(j))
                     if not a or a[2] != lo: continue
                     if not any(is_adrp(word(i)) and word(i) & 31 == a[1] and adrp_page(word(i), i) == s & ~0xFFF for i in range(max(0, j - 20), j, 4)): continue
-                    o = registered_at(word, text_end, j)
+                    o = registered_at(word, text_end, j, data_off)
                     if o is not None: objs.add(o)
             s = img.find(pat, s + z, data_off)
     if not objs: return None, f'{name}: not registered'
-    if len(objs) > 1: return None, f'[RED] {name}: registered at {len(objs)} objects (' + ', '.join(f'{o:#x}' for o in sorted(objs)) + ')'
-    o = objs.pop()
+    if len(objs) > 1: return None, f'[RED] {name}: registered at {len(objs)} objects (' + ', '.join(f'{o:#x}' for o, _ in sorted(objs)) + ')'
+    o, is_ref = objs.pop()
+    if is_ref: return (o, True), f'{name} (ref) at {o:#x}'
     return o, f'{name} at {o:#x}'
 
 def find_all(img, text_end, ro_off, data_off):

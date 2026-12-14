@@ -8,11 +8,16 @@
 static int rd(uint64_t a, void *out, size_t n) { return a >= 0x1000 && !plat_mem_read(a, out, n); }
 
 // main's offset of the TAutoConsoleVariable registered under `name`, 0 if the rewriter found none (not an Unreal main, not one of ue_cvar.py's NAMES, or registered at two objects)
-uint64_t dm_ue_cvar(const char *name) {
+uint64_t dm_ue_cvar_ex(const char *name, uint8_t *is_ref) {
+    if (is_ref) *is_ref = 0;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main"))
-        for (int k = 0; k < g_mod[i].n_ue_cvar; k++) if (!strcmp(g_mod[i].ue_cvar[k].name, name)) return g_mod[i].ue_cvar[k].off;
+        for (int k = 0; k < g_mod[i].n_ue_cvar; k++) if (!strcmp(g_mod[i].ue_cvar[k].name, name)) {
+            if (is_ref) *is_ref = g_mod[i].ue_cvar[k].is_ref;
+            return g_mod[i].ue_cvar[k].off;
+        }
     return 0;
 }
+uint64_t dm_ue_cvar(const char *name) { return dm_ue_cvar_ex(name, NULL); }
 
 static uint8_t *main_base(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) return g_mod[i].base;
@@ -87,6 +92,11 @@ static const ue_spec_t k_ue_specs[] = {
     { "r.UniformBufferPooling",             UE_I32,  0.0f,    1.0f },
     { "r.RayTracing",                       UE_I32,  0.0f,    2.0f },
     { "r.AllowStaticLighting",              UE_I32,  0.0f,    1.0f },
+    { "fx.Niagara.QualityLevel",            UE_I32,  0.0f,    4.0f },
+    { "fx.NiagaraGlobalSpawnCountScale",    UE_F32,  0.0f,    5.0f },
+    { "fx.MaxNiagaraGPUParticlesSpawnPerFrame", UE_I32, 0.0f, 1000000.0f },
+    { "fx.NiagaraAllowGPUParticles",        UE_I32,  0.0f,    1.0f },
+    { "fx.NiagaraAllowComputeShaders",      UE_I32,  0.0f,    1.0f },
 };
 enum { UE_NSPEC = (int)(sizeof k_ue_specs / sizeof *k_ue_specs) };
 
@@ -97,6 +107,7 @@ typedef struct {
     float fval;
     int nlog;
     int active;
+    uint8_t is_ref;
 } ue_ov_t;
 
 static ue_ov_t g_ue_ov[UE_NSPEC];
@@ -201,15 +212,22 @@ static void ue_ov_init(void) {
         ue_ov_set("r.Water.SingleLayer.Reflection", 0, "DM_UE_PERF=3");
         ue_ov_set("r.LightFunctionQuality", 0, "DM_UE_PERF=3");
         ue_ov_set("r.ParticleLightQuality", 0, "DM_UE_PERF=3");
-        ue_ov_set("r.EmitterSpawnRateScale", 0.5, "DM_UE_PERF=3");
+        ue_ov_set("r.EmitterSpawnRateScale", 0, "DM_UE_PERF=3");
+        ue_ov_set("r.Fog", 0, "DM_UE_PERF=3");
         ue_ov_set("r.DetailMode", 0, "DM_UE_PERF=3");
         ue_ov_set("r.ViewDistanceScale", 0.25, "DM_UE_PERF=3");
+        ue_ov_set("r.StaticMeshLODDistanceScale", 3, "DM_UE_PERF=3");
         ue_ov_set("r.MaxAnisotropy", 0, "DM_UE_PERF=3");
         ue_ov_set("foliage.LODDistanceScale", 0.25, "DM_UE_PERF=3");
         ue_ov_set("r.Streaming.MipBias", 2, "DM_UE_PERF=3");
         ue_ov_set("r.Streaming.Boost", 0.1, "DM_UE_PERF=3");
         ue_ov_set("r.CompileShadersForDevelopment", 0, "DM_UE_PERF=3");
         ue_ov_set("r.UniformBufferPooling", 1, "DM_UE_PERF=3");
+        ue_ov_set("fx.Niagara.QualityLevel", 0, "DM_UE_PERF=3");
+        ue_ov_set("fx.NiagaraGlobalSpawnCountScale", 0, "DM_UE_PERF=3");
+        ue_ov_set("fx.MaxNiagaraGPUParticlesSpawnPerFrame", 0, "DM_UE_PERF=3");
+        ue_ov_set("fx.NiagaraAllowGPUParticles", 0, "DM_UE_PERF=3");
+        ue_ov_set("fx.NiagaraAllowComputeShaders", 0, "DM_UE_PERF=3");
     }
     const char *ce = getenv("DM_UE_CVARS");
     if (ce && *ce) {
@@ -235,7 +253,7 @@ static void ue_ov_init(void) {
     int nfound = 0, nmiss = 0;
     for (int i = 0; i < UE_NSPEC; i++) {
         if (!g_ue_ov[i].active) continue;
-        g_ue_ov[i].obj_off = dm_ue_cvar(g_ue_ov[i].spec->name);
+        g_ue_ov[i].obj_off = dm_ue_cvar_ex(g_ue_ov[i].spec->name, &g_ue_ov[i].is_ref);
         if (g_ue_ov[i].obj_off) nfound++;
         else { g_ue_ov[i].active = 0; nmiss++; }
     }
@@ -247,8 +265,14 @@ static void ue_ov_tick(uint8_t *base) {
         ue_ov_t *o = &g_ue_ov[i];
         if (!o->active) continue;
         uint64_t val = 0;
-        if (!rd((uint64_t)(uintptr_t)(base + o->obj_off + 0x10), &val, sizeof val) || !val) continue;
-        for (int c = 0; c < 2; c++) {
+        int ncopy = 2;
+        if (o->is_ref) {
+            val = (uint64_t)(uintptr_t)(base + o->obj_off);
+            ncopy = 1;
+        } else {
+            if (!rd((uint64_t)(uintptr_t)(base + o->obj_off + 0x10), &val, sizeof val) || !val) continue;
+        }
+        for (int c = 0; c < ncopy; c++) {
             uint32_t *p = (uint32_t *)(uintptr_t)(val + 4 * (uint64_t)c);
             uint32_t cur_bits = 0, want_bits = 0;
             if (!rd((uint64_t)(uintptr_t)p, &cur_bits, sizeof cur_bits)) continue;
@@ -261,10 +285,10 @@ static void ue_ov_tick(uint8_t *base) {
                 o->nlog++;
                 if (o->spec->kind == UE_I32) {
                     int32_t cur_i; memcpy(&cur_i, &cur_bits, 4);
-                    LOG("main: Unreal %s (%s thread) %d → %d", o->spec->name, c ? "render" : "game", cur_i, o->ival);
+                    LOG("main: Unreal %s (%s) %d → %d", o->spec->name, o->is_ref ? "ref" : c ? "render thread" : "game thread", cur_i, o->ival);
                 } else {
                     float cur_f; memcpy(&cur_f, &cur_bits, 4);
-                    LOG("main: Unreal %s (%s thread) %.2f → %.2f", o->spec->name, c ? "render" : "game", cur_f, o->fval);
+                    LOG("main: Unreal %s (%s) %.2f → %.2f", o->spec->name, o->is_ref ? "ref" : c ? "render thread" : "game thread", cur_f, o->fval);
                 }
             }
         }
