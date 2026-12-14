@@ -136,7 +136,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Mewgenics](#mewgenics) | 0 | 10 | 0 | 0 | 2 | `build` → `game` ×2 |
 | [Minecraft Dungeons II](#minecraft-dungeons-ii) | 0 | 4 | 1 | 0 | 1 | `game`, `build` → `game` ×2 |
 | [Monster Hunter Rise](#monster-hunter-rise) | 0 | 0 | 0 | 0 | 1 | `build` → `engine` |
-| [MOUSE P.I. For Hire](#mouse-pi-for-hire) | 0 | 1 | 0 | 0 | 1 | `build` → `game` ×2 |
+| [MOUSE P.I. For Hire](#mouse-pi-for-hire) | 0 | 1 | 0 | 0 | 3 | `build` → `game` ×2 |
 | [NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst](#naruto-shippuden-ultimate-ninja-storm-3-full-burst) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` |
 | [Need For Speed™ Hot Pursuit Remastered](#need-for-speed-hot-pursuit-remastered) | 1 | 0 | 0 | 0 | 5 | `build` → `game`, `build` → `engine` |
@@ -400,7 +400,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `engine`**, frame rate, blocked: one Frostbite game here, judgement: Frostbite's frame regulator at a fixed pointer. Engine code other Frostbite games ship (the simulation's own rate is already set by name)
 
 - **1.8d.310c `main`** `a48c0de3…`
-  - host [hle_fpslock.c:122](../../dm/host/hle_fpslock.c#L122): engine frame limit set to fps_target: FIFA frame regulator
+  - host [hle_fpslock.c:125](../../dm/host/hle_fpslock.c#L125): engine frame limit set to fps_target: FIFA frame regulator
 
 ### FINAL FANTASY TACTICS - The Ivalice Chronicles
 
@@ -554,7 +554,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `engine`**, frame rate, blocked: one game on that engine here, judgement: Next Level Games' frame limiter target at a fixed address. The studio's engine, which its other games ship
 
 - **1.4.0 `main`** `79e5950f…`
-  - host [hle_fpslock.c:107](../../dm/host/hle_fpslock.c#L107): engine frame limit set to fps_target: NLG frame limiter target
+  - host [hle_fpslock.c:110](../../dm/host/hle_fpslock.c#L110): engine frame limit set to fps_target: NLG frame limiter target
 
 ### Mario + Rabbids® Sparks of Hope
 
@@ -667,7 +667,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`build` → `engine`**, frame rate, blocked: one RE Engine game here, judgement: RE Engine's frame limit at a fixed pointer. Engine code other RE Engine games ship
 
 - **16.0.2 `main`** `c9a3dd77…`
-  - host [hle_fpslock.c:103](../../dm/host/hle_fpslock.c#L103): engine frame limit set to fps_target: RE Engine frame limit
+  - host [hle_fpslock.c:106](../../dm/host/hle_fpslock.c#L106): engine frame limit set to fps_target: RE Engine frame limit
 
 ### MOUSE P.I. For Hire
 
@@ -679,6 +679,8 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **v458752 `main`** `bf453c0d…` ([patches.py:20](../../dm/games/040094B02455C000/patches.py#L20))
   - gate 302 at `+0x1a62ca8`: camera aspect division (fdiv s1,s1,s10, twice the camera aspect over the info field; perspective arm of the projection builder); dividend s1 scaled so the aspect becomes the picture shape
   - host [mouse_wide.c:20](../../dm/host/android/mouse_wide.c#L20): build check
+  - host [hle_fpslock.c:101](../../dm/host/hle_fpslock.c#L101): engine frame limit set to fps_target: Unity targetFrameRate
+  - host [hle_fpslock.c:394](../../dm/host/hle_fpslock.c#L394): build check
 
 ### NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
 
@@ -706,11 +708,11 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **1.0.3 `main`** `799d1061…` ([patches.py:7](../../dm/games/010029B0118E8000/patches.py#L7))
   - cut `+0x4835a4`: frame limiter spin: b.gt main+0x483588 → nop (the host paces the frames)
-  - host [hle_fpslock.c:112](../../dm/host/hle_fpslock.c#L112): engine frame limit set to fps_target: Criterion 60 fps mode
-  - host [hle_fpslock.c:113](../../dm/host/hle_fpslock.c#L113): engine frame limit set to fps_target: Criterion frame ticks
-  - host [hle_fpslock.c:114](../../dm/host/hle_fpslock.c#L114): engine frame limit set to fps_target: Criterion frame ticks / 10
-  - host [hle_fpslock.c:115](../../dm/host/hle_fpslock.c#L115): engine frame limit set to fps_target: Criterion 2D game step
-  - host [hle_fpslock.c:116](../../dm/host/hle_fpslock.c#L116): engine frame limit set to fps_target: Criterion 3D game step
+  - host [hle_fpslock.c:115](../../dm/host/hle_fpslock.c#L115): engine frame limit set to fps_target: Criterion 60 fps mode
+  - host [hle_fpslock.c:116](../../dm/host/hle_fpslock.c#L116): engine frame limit set to fps_target: Criterion frame ticks
+  - host [hle_fpslock.c:117](../../dm/host/hle_fpslock.c#L117): engine frame limit set to fps_target: Criterion frame ticks / 10
+  - host [hle_fpslock.c:118](../../dm/host/hle_fpslock.c#L118): engine frame limit set to fps_target: Criterion 2D game step
+  - host [hle_fpslock.c:119](../../dm/host/hle_fpslock.c#L119): engine frame limit set to fps_target: Criterion 3D game step
 
 ### NieR:Automata The End of YoRHa Edition (010056B015FE8000)
 
@@ -729,7 +731,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0x9bf4d4`: dynamic resolution: optimal frame cost 32.01 -> 16.005 ms at 60 fps (second load)
   - cut `+0x9bf4f8`: dynamic resolution: good frame cost 30 -> 15 ms at 60 fps
   - launcher capabilities: DYNAMIC_RESOLUTION
-  - host [hle_fpslock.c:199](../../dm/host/hle_fpslock.c#L199): frame interval and dynamic-resolution floor
+  - host [hle_fpslock.c:202](../../dm/host/hle_fpslock.c#L202): frame interval and dynamic-resolution floor
 
 ### NieR:Automata The End of YoRHa Edition (0100B8E016F76000)
 
@@ -748,7 +750,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0x9c08e8`: dynamic resolution lower bound follows the selected preset
   - cut `+0x9c08f4`: dynamic resolution lower bound follows the selected preset
   - launcher capabilities: DYNAMIC_RESOLUTION
-  - host [hle_fpslock.c:200](../../dm/host/hle_fpslock.c#L200): frame interval and dynamic-resolution floor
+  - host [hle_fpslock.c:203](../../dm/host/hle_fpslock.c#L203): frame interval and dynamic-resolution floor
 
 ### Ori and the Will of the Wisps
 

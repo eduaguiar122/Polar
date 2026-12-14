@@ -1069,6 +1069,18 @@ NVN(nvnTextureViewSetTarget, void, NVNtextureView *v, NVNtextureTarget t) { VW(v
 NVN(nvnTextureViewGetLayers, NVNboolean, const NVNtextureView *v, int *min, int *n) {
     const view_t *o = (const view_t *)v; *min = o->min_layer; *n = o->nlayers; return o->set_layers;
 }
+NVN(nvnTextureViewCompare, NVNboolean, const NVNtextureView *a, const NVNtextureView *b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    const view_t *x = (const view_t *)a, *y = (const view_t *)b;
+    if (x->set_levels != y->set_levels || (x->set_levels && (x->base_level != y->base_level || x->nlevels != y->nlevels))) return 0;
+    if (x->set_layers != y->set_layers || (x->set_layers && (x->min_layer != y->min_layer || x->nlayers != y->nlayers))) return 0;
+    if (x->set_format != y->set_format || (x->set_format && x->format != y->format)) return 0;
+    if (x->set_target != y->set_target || (x->set_target && x->target != y->target)) return 0;
+    if (x->set_swizzle != y->set_swizzle || (x->set_swizzle && memcmp(x->swz, y->swz, sizeof x->swz))) return 0;
+    if (x->set_dsmode != y->set_dsmode || (x->set_dsmode && x->dsmode != y->dsmode)) return 0;
+    return 1;
+}
 NVN(nvnTextureGetViewOffset, ptrdiff_t, const NVNtexture *t, const NVNtextureView *v) {
     const tex_t *o = CTX(t); const view_t *w = (const view_t *)v;
     if (!w) return 0;

@@ -96,6 +96,9 @@ static const lock_t k_locks[] = {
     // Pokemon Shining Pearl 1.3.0, Brilliant Diamond's twin: the engine code is at the same place in its main (the setter at main+0x5fa630 stores w0 at main+0x4afc868,
     // the getter at +0x5fa620 reads it; read from the build's own code)
     { "38f59cbda2eb9c44b72f94c4d25935a2", "Unity targetFrameRate", 0, 0x4afc868, FPS_I32, 1 },
+    // MOUSE P.I. For Hire v458752 (1.2.2, Unity 6000.3.13f1): Unity's Application.targetFrameRate. Its icall registration loop (main+0x1baa154, 3875 entries) resolves
+    // UnityEngine.Application::set_targetFrameRate (entry 429) to main+0x1b6b580 -> main+0xdf0f00, which stores w0 at main+0xbe18420.
+    { "bf453c0d862d3629012d027e04c0957c", "Unity targetFrameRate", 0, 0xbe18420, FPS_I32, 1 },
     // Monster Hunter Rise 16.0.2: RE Engine's frame limit, a float at [main+0x1295b3f0]+0x434 (the pointer is a global in main's bss). The frame loop (main+0x6b106c8) sleeps until
     // [+0x430] / [+0x434] sixtieths of a second have passed ([+0x430] = 60) and steps the game by the time that really passed (+0x41c), so a higher limit runs the game faster in frames
     // at the same speed. The game sets 30 after boot; it also asks for present interval 2, which the profile's present_interval display ignores.
@@ -387,6 +390,11 @@ static void lock_find(void) {
         }
         if (g_mod[i].unity_qs_ptr && g_mod[i].unity_qs_size) {
             uq.base = g_mod[i].base; uq.ptr = g_mod[i].unity_qs_ptr; uq.idx = g_mod[i].unity_qs_idx; uq.arr = g_mod[i].unity_qs_arr; uq.size = g_mod[i].unity_qs_size; uq.vsync = g_mod[i].unity_qs_vsync;
+            LOG("main: Unity QualitySettings at [main+%#llx], vSyncCount at [+%#x] + [+%#x] * %#x + %#x", (unsigned long long)uq.ptr, uq.arr, uq.idx, uq.size, uq.vsync);
+        } else if (!uq.base && !strcmp(g_mod[i].build_id, "bf453c0d862d3629012d027e04c0957c")) {
+            // MOUSE P.I. For Hire v458752 (Unity 6000.3.13f1): QualitySettings::get_vSyncCount (main+0x1b74ae0) calls GetManagerFromContext(11) ([main+0xd41da78])
+            // and reads [[+0x20] + [+0x64] * 0x108 + 0x88].
+            uq.base = g_mod[i].base; uq.ptr = 0xd41da78; uq.idx = 0x64; uq.arr = 0x20; uq.size = 0x108; uq.vsync = 0x88;
             LOG("main: Unity QualitySettings at [main+%#llx], vSyncCount at [+%#x] + [+%#x] * %#x + %#x", (unsigned long long)uq.ptr, uq.arr, uq.idx, uq.size, uq.vsync);
         }
         for (int k = 0; k < NSTEPS; k++) if (k_steps[k].build[0] && !strcmp(g_mod[i].build_id, k_steps[k].build)) {   // a step count: field = the count, scale = the mode field
