@@ -67,6 +67,10 @@ The [games table](../dm/games/README.md#games) lists every title the app knows a
 | [Outlast: Bundle of Terror](../dm/games/01008D4007A1E000/README.md) | 1.0.1 | `01008D4007A1E000` |
 | [Unravel Two](../dm/games/0100E5D00CC0C000/README.md) | 1.0.1 | `0100E5D00CC0C000` |
 | [Mewgenics](../dm/games/04009B802881A000/README.md) | 1.1.21220 | `04009B802881A000` |
+| [Fast Fusion](../dm/games/040041E0212AE000/README.md) | v262144 (Switch 2) | `040041E0212AE000` |
+| [Persona 3 Reload](../dm/games/040091C0232EE000/README.md) | v262144 (Switch 2) | `040091C0232EE000` |
+| [MOUSE P.I. For Hire](../dm/games/040094B02455C000/README.md) | v458752 (Switch 2) | `040094B02455C000` |
+| [Guilty Gear Strive](../dm/games/0100AB401F136000/README.md) | 1.08 | `0100AB401F136000` |
 
 ## Licence and credits
 
