@@ -23,6 +23,7 @@
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
+#define RES_MOUNT_NAME_EXISTS 0x7802u  // fs module 2, description 60: ResultMountNameAlreadyExists
 #define RES_TARGET_NOT_FOUND 0x7D402u   // fs module 2, description 1002
 enum { MODE_READ = 1, MODE_WRITE = 2, MODE_APPEND = 4 };
 enum { ENT_DIR = 0, ENT_FILE = 1 };
@@ -219,10 +220,11 @@ static Result mount_ex(const char *name, const char *dir, int ro, int txn, int s
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_nmnt; i++)
         if (mnt_named(&g_mnt[i], name)) {
-            // A save mounted under a name that already holds another user's save, with no Unmount between: on Horizon the mount fails (the name exists); here the name keeps
-            // the save it has, which the game then reads as the other user's
+            // A second save caller does not own the first caller's mount.
+            // Returning success would let either caller unmount the active transaction.
+            Result r = txn ? RES_MOUNT_NAME_EXISTS : RES_OK;
             if (txn && g_mnt[i].save && g_mnt[i].commit[0] && strcmp(g_mnt[i].commit, dir)) LOG("[RED] fs mount %s: the name still holds the save %s, not %s (no Unmount before it)", name, g_mnt[i].commit, dir);
-            pthread_mutex_unlock(&g_lock); return RES_OK;
+            pthread_mutex_unlock(&g_lock); return r;
         }
     // A save takes an entry an Unmount freed (h_fs_Unmount: only save entries are ever freed), unless a mounted entry still shares that entry's transaction (txn_root):
     // a game that mounts and unmounts its save again and again then keeps one entry instead of filling the table. Other mounts are never unmounted: they always append

@@ -633,7 +633,7 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
         }
         if (ops[i].kind == 2 && ops[i].v) {   // a segment timestamp: the completion time less the GPU time from this report to the last
             uint64_t back = (uint64_t)((double)(tmax - gq[q++]) * g_sq_ns); uint64_t tk = nvn_timestamp_from_ns(g > back ? g - back : 0), tt = ops[i].type;
-            uint64_t rec[2] = {DM_GAME_RENDER_COND ? 0 : tk, tk}; (void)tt;
+            uint64_t rec[2] = {ops[i].mode == 1 ? ops[i].q1 : (DM_GAME_RENDER_COND ? 0 : tk), tk}; (void)tt;
             memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec); continue;
         }
         if (ops[i].kind == 1) { volatile uint32_t *v = (volatile uint32_t *)(uintptr_t)ops[i].addr; if (ops[i].mode == NVN_EVENT_SIGNAL_MODE_ADD) *v += ops[i].v; else *v = ops[i].v;
@@ -642,7 +642,7 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
             // A timestamp report's counter: the time, or 0 under render_cond (as on the GPU, nvn_mtl.m rc_value). Samples passed not counted (oq_report: DM_VK_OCCLUSION=0, no query
             // pool, no reset before it, no GPU): monotonic 1, 2, ... (or 1 when q0 is 0), so difference-based occlusion culling keeps everything visible
             uint64_t t = ops[i].type, sp = ops[i].q0 ? ops[i].q0 : 1;
-            uint64_t rec[2] = {t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? (DM_GAME_RENDER_COND ? 0 : ticks) : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? sp : 0, ticks};
+            uint64_t rec[2] = {ops[i].mode == 1 ? ops[i].q1 : (t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? (DM_GAME_RENDER_COND ? 0 : ticks) : t == NVN_COUNTER_TYPE_SAMPLES_PASSED ? sp : 0), ticks};
             memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec);
         }
     }
@@ -2001,7 +2001,7 @@ void vka_memu_stop_stats(char *b, size_t n, double frames) {
 static int memu_allowed(uint32_t op) {
     switch (op) {
     case OP_END: case OP_JUMP: case OP_BEGIN: case OP_CALL: case OP_DRAW: case OP_DRAW_IDX: case OP_SCISSOR: case OP_COPY_STRIDE: case OP_CLEAR_COLOR: case OP_CLEAR_DS:
-    case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_FENCE_SYNC: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR:
+    case OP_REPORT_COUNTER: case OP_REPORT_VALUE: case OP_RESET_COUNTER: case OP_FENCE_SYNC: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR:
     case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1: case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP:
     case OP_BIND_IMG: case OP_STENCIL: case OP_POLY_OFFSET: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BLEND_COLOR: case OP_DEPTH_CLAMP: case OP_TF_BIND: case OP_TF_STATE:
     case OP_RAST_DISCARD: case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_ALPHA_REF: case OP_PUSH_CONST: return 1;
@@ -2196,7 +2196,7 @@ static void tbdr_pass_scan(const uint8_t *p) {
             case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP:
             case OP_BIND_IMG: case OP_POLY_OFFSET: case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_BLEND_COLOR:
             case OP_DEPTH_CLAMP: case OP_TF_BIND: case OP_TF_STATE: case OP_VP_SWIZZLE: case OP_PRIM_RESTART:
-            case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_COPY_STRIDE: case OP_REPORT_COUNTER: case OP_RESET_COUNTER:
+            case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_COPY_STRIDE: case OP_REPORT_COUNTER: case OP_REPORT_VALUE: case OP_RESET_COUNTER:
             case OP_FENCE_SYNC: case OP_SIGNAL_EVENT: case OP_BEGIN: case OP_RENDER_COND:
                 break;
             case OP_UPDATE_UB: no_dc = 1; break;
@@ -2280,7 +2280,7 @@ static void tbdr_pass_scan(const uint8_t *p) {
                        h.op == OP_SET_TEX_POOL || h.op == OP_SET_SAMP_POOL || h.op == OP_BLEND_COLOR || h.op == OP_DEPTH_CLAMP ||
                        h.op == OP_STENCIL || h.op == OP_TF_BIND || h.op == OP_TF_STATE || h.op == OP_VP_SWIZZLE ||
                        h.op == OP_PRIM_RESTART || h.op == OP_ALPHA_REF || h.op == OP_PUSH_CONST || h.op == OP_COPY_STRIDE ||
-                       h.op == OP_REPORT_COUNTER || h.op == OP_RESET_COUNTER || h.op == OP_FENCE_SYNC || h.op == OP_SIGNAL_EVENT ||
+                       h.op == OP_REPORT_COUNTER || h.op == OP_REPORT_VALUE || h.op == OP_RESET_COUNTER || h.op == OP_FENCE_SYNC || h.op == OP_SIGNAL_EVENT ||
                        h.op == OP_BEGIN || h.op == OP_RAST_DISCARD || h.op == OP_BARRIER || h.op == OP_UPDATE_UB ||
                        h.op == OP_CLEAR_BUF || h.op == OP_COPY_B2B) {
                 // Pure state, descriptor binding, UBO/buffer, counter, or barrier ops between passes: cannot read attachments
@@ -2320,12 +2320,12 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
             if (!S.rc_skip) vka_disp_settle(g_cb);
             break;
         case OP_CLEAR_BUF: case OP_COPY_B2B: case OP_COPY_B2T:
-        case OP_COPY_T2B: case OP_COPY_T2T: case OP_UPDATE_UB: case OP_REPORT_COUNTER: vka_disp_settle(g_cb); break;
+        case OP_COPY_T2B: case OP_COPY_T2T: case OP_UPDATE_UB: case OP_REPORT_COUNTER: case OP_REPORT_VALUE: vka_disp_settle(g_cb); break;
         default: break;
         }
         if ((h.op == OP_DRAW || h.op == OP_DRAW_IDX) && !S.rc_skip) chunk_check();   // before a draw that opens a new pass
         switch (h.op) {   // a render pass a draw opened stays open across draws and state; anything else closes it first
-        case OP_END: case OP_BEGIN: case OP_JUMP: case OP_CALL: case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_FENCE_SYNC: case OP_RENDER_COND: case OP_RESET_COUNTER: case OP_WAIT_EVENT: case OP_WAIT_SYNC:
+        case OP_END: case OP_BEGIN: case OP_JUMP: case OP_CALL: case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_REPORT_VALUE: case OP_FENCE_SYNC: case OP_RENDER_COND: case OP_RESET_COUNTER: case OP_WAIT_EVENT: case OP_WAIT_SYNC:
         case OP_SCISSOR: case OP_COPY_STRIDE: case OP_UPDATE_UB: case OP_DRAW: case OP_DRAW_IDX: break;
         case OP_SET_RT: if (g_cb && !vka_pass_keep()) vka_rp_end(); else if (g_cb) vka_rp_set_rt((const p_set_rt *)a); break;
         case OP_BARRIER: if (g_cb && vka_rp_is_open()) { int32_t bits; memcpy(&bits, a, 4); bar_kept = vka_rp_game_barrier((uint32_t)bits); if (!bar_kept) vka_rp_end(); }
@@ -2371,6 +2371,19 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
                 rc_note(ad, t == NVN_COUNTER_TYPE_TIMESTAMP || t == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? RCK_TS : counted ? RCK_OQ : RCK_CONST, oq0, oq1, oq_fr, oq_lo);
             if (atomic_load_explicit(&g_synclog, memory_order_relaxed) > 0) VLOG("sync report: frame %llu type %llu at draw %llu of the submission, part %d, recording at %.2f ms", (unsigned long long)g_frame,
                                                                            (unsigned long long)t, (unsigned long long)(g_stat_draws - g_sub_draws0), g_nx + 1, ms_now());
+            break; }
+        case OP_REPORT_VALUE: { const p_report_value *rv = a;
+            uint32_t q = 0;
+            if (g_sqp && g_cb && g_sq_n < SEGQ) {
+                q = (uint32_t)(g_sq_base + g_sq_n++) + 1;
+                struct { VkCommandBuffer cb; VkPipelineStageFlagBits st; uint32_t q; } w = {g_cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q - 1};
+                if (!vka_enc_call(seg_write, &w, sizeof w)) seg_write(&w);
+                vka_rp_note_ts();
+            }
+            if (q) g_slot_nq[g_sq_base / SEGQ] = g_sq_n;
+            post((pop){2, 1, q, NVN_COUNTER_TYPE_TIMESTAMP, rv->addr, q ? atomic_load(&g_slot_use[g_sq_base / SEGQ]) : 0, (uint64_t)rv->value});
+            if (DM_GAME_RENDER_COND || cr_enabled())
+                rc_note(rv->addr, RCK_CONST, (uint64_t)rv->value, 0, 0, 0);
             break; }
         case OP_FENCE_SYNC: { sync_t *s; memcpy(&s, a, 8); s->fence = g_cur_fence ? g_cur_fence : vka_fence_last() + 1; s->fenced = 1; break; }   // the fence this submission commits with
         case OP_RENDER_COND: { const p_render_cond *rc = a;

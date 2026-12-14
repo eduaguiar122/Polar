@@ -705,13 +705,28 @@ HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBuff
     pthread_mutex_unlock(&a->m);
     return ok;      // bool: false when the queue is full (the real device has a limit too)
 }
-HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a played buffer; NULL if none", gbuf *, h_au_Released, void *g) {
-    aout *a = ao(g); gbuf *b = NULL;
+static gbuf *au_pop_released(aout *a, int *more) {
+    gbuf *b = NULL;
+    int rem = 0;
     pthread_mutex_lock(&a->m);
     uint32_t rr = atomic_load_explicit(&a->rel_head, memory_order_relaxed);
     uint32_t rw = atomic_load_explicit(&a->rel_tail, memory_order_acquire);
-    if (rr != rw) { b = a->rel[rr & (RELMAX - 1)]; atomic_store_explicit(&a->rel_head, rr + 1, memory_order_release); }
+    if (rr != rw) {
+        b = a->rel[rr & (RELMAX - 1)];
+        atomic_store_explicit(&a->rel_head, rr + 1, memory_order_release);
+        rem = (rr + 1) != rw;
+    }
     pthread_mutex_unlock(&a->m);
+    if (more) *more = rem;
+    return b;
+}
+HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a played buffer; NULL if none", gbuf *, h_au_Released, void *g) {
+    aout *a = ao(g);
+    int more = 0;
+    gbuf *b = au_pop_released(a, &more);
+    // Re-signal synchronously when released buffers remain so auto-clear loops reclaiming one buffer per WaitSystemEvent
+    // (e.g. UE4 Switch AudioOut) recover after a stall, and immediate TryWaitSystemEvent sees the signal before return.
+    if (more && a->event) hle_signal_bound_system_event(a->event);
     return b;
 }
 
@@ -746,7 +761,8 @@ typedef struct { uint8_t key[64]; pthread_mutex_t m; int ch, fmt, cap, queued, n
 typedef struct { gbuf b; int frames; int16_t pcm[]; } oblock;
 static ostream *os_of(const void *g) { ostream *o = objmap_get(g); if (!o) die("OutputStream %p was not opened by the host", g); return o; }
 static void os_reclaim(ostream *o) {   // under o->m: the blocks the output played
-    gbuf *b; while ((b = h_au_Released(o->key))) { oblock *k = (oblock *)b; o->queued -= k->frames; o->nblk--; free(k); }
+    aout *a = ao(o->key);
+    gbuf *b; while ((b = au_pop_released(a, NULL))) { oblock *k = (oblock *)b; o->queued -= k->frames; o->nblk--; free(k); }
 }
 // One line about a stream's writes every 5 s while the game uses it (under o->m): what the game wrote, what the stream refused, how often it had no room, what a purge dropped. A voice that
 // stops early shows as writes that stop (the game's side) or as refusals and a full queue (the host's); nothing here changes a call's answer
@@ -799,15 +815,37 @@ HLE_FORCE("_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15Aud
     (void)buf; (void)size; (void)dev; (void)flags;
     return os_open(g, NULL, fmt, frames, __builtin_return_address(0));
 }
+// A started stream with free room fires its event immediately rather than waiting for a played block to release
+// (games that open an event-driven OutputStream, start it empty, and block on WaitSystemEvent before their first write).
+static void os_signal_if_room(ostream *o) {
+    aout *a = ao(o->key);
+    if (!a->event) return;
+    pthread_mutex_lock(&o->m);
+    os_reclaim(o);
+    int room = o->nblk < QMAX - 1 && o->queued < o->cap;
+    pthread_mutex_unlock(&o->m);
+    if (room) hle_signal_bound_system_event(a->event);
+}
+static Result os_start_one(void *g, void *lr, int log_stats) {
+    ostream *o = os_of(g);
+    int was = o->state;
+    o->state = OS_STARTED;
+    pthread_mutex_lock(&o->m);
+    o->starts++;
+    if (log_stats) os_log_stats(o, NULL);
+    pthread_mutex_unlock(&o->m);
+    Result r = au_start_at(o->key, lr);
+    if (!r && was != OS_STARTED) os_signal_if_room(o);
+    return r;
+}
 HLE_FORCE_BIG("_ZN2nn5audio17StartOutputStreamEPNS0_16OutputStreamTypeE", "start the stream's output", Result, h_os_Start, void *g) {
-    ostream *o = os_of(g); o->state = OS_STARTED; pthread_mutex_lock(&o->m); o->starts++; os_log_stats(o, NULL); pthread_mutex_unlock(&o->m);
-    return au_start_at(o->key, dm_bigstack_caller(__builtin_return_address(0)));
+    return os_start_one(g, dm_bigstack_caller(__builtin_return_address(0)), 1);
 }
 HLE_FORCE_BIG("_ZN2nn5audio18StartOutputStreamsEPKPNS0_16OutputStreamTypeEi", "start several streams' outputs", Result, h_os_StartN, void *const *gs, int n) {
     void *lr = dm_bigstack_caller(__builtin_return_address(0));
     for (int i = 0; i < n; i++) {
-        ostream *o = os_of(gs[i]); o->state = OS_STARTED; pthread_mutex_lock(&o->m); o->starts++; pthread_mutex_unlock(&o->m);
-        Result r = au_start_at(o->key, lr); if (r) return r;
+        Result r = os_start_one(gs[i], lr, 0);
+        if (r) return r;
     }
     return RES_OK;
 }
@@ -909,7 +947,7 @@ void dm_pcmout_wait(void *k, int ms) { plat_sem_wait_ns(ao(k)->rel_sem, (int64_t
 void dm_pcmout_start(void *k) { au_start_at(k, NULL); }
 void dm_pcmout_close(void *k) { au_close(k, NULL); free(k); }   // stop, take it out of the registry (frees its AOMAX slot), free it and its key
 int dm_pcmout_append(void *k, void *b) { return (int)h_au_Append(k, b); }
-void *dm_pcmout_released(void *k) { return h_au_Released(k); }
+void *dm_pcmout_released(void *k) { return au_pop_released(ao(k), NULL); }
 
 // Front-end lifecycle / audio session interruption: suspend real audio output, with the silent sink taking over real-time consumption meanwhile (pacing unbroken); switch back to the AudioUnit on resume.
 // The front end calls with 1 on going to background / interruption began, and with 0 on returning to foreground / interruption ended (shouldResume).

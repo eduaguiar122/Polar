@@ -82,17 +82,94 @@ static void check_freed(void *p, const char *how) {
     if (dm_map_source_overlap((uint64_t)(uintptr_t)p, sz, &s, &n)) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 32)
         LOG("[RED] Unreal heap: block %p +%#llx %s while it holds the source of a live MapMemory (%#llx +%#llx): its UnmapMemory will copy a stack over it", p, (unsigned long long)sz, how, (unsigned long long)s, (unsigned long long)n); }
 }
-static void release(void *p) { if (p) { check_freed(p, "freed"); used(-(int64_t)plat_malloc_size(p)); plat_zone_free(g_zone, p); } }
+// FMallocBinned3 leaves a freed small block untouched in a per-thread, per-size-class cache until it is reused, and games depend on it: TMap::Add(Key, *Found) grows the map, freeing the
+// block Found points into, and only then copies from it, and some SDKs read a small freed handle across intervening allocations. A host allocator clears/reuses a freed block at once,
+// so each thread keeps power-of-two size-class rings up to FREED_MAX intact (8 KiB per class for 16..512 B, 16 slots for 1..4 KiB, 8 slots for 8..32 KiB: at most 608 KiB of blocks
+// per allocating thread), and really frees the displaced block. Neither other threads nor other size classes can evict a thread's just-freed block, and thread exit and Trim drain every
+// ring. Larger blocks go back at once, as Binned3's OS-backed allocations do.
+enum { FREED_MAX = 32 << 10, FREED_CLASSES = 12, FREED_SLOTS = 1080 };
+static const struct { uint16_t off, mask; } k_freed_ring[FREED_CLASSES] = {
+    {    0, 511 },   // <= 16 B   (8 KiB)
+    {  512, 255 },   // <= 32 B   (8 KiB)
+    {  768, 127 },   // <= 64 B   (8 KiB)
+    {  896,  63 },   // <= 128 B  (8 KiB)
+    {  960,  31 },   // <= 256 B  (8 KiB)
+    {  992,  15 },   // <= 512 B  (8 KiB)
+    { 1008,  15 },   // <= 1 KiB  (16 KiB)
+    { 1024,  15 },   // <= 2 KiB  (32 KiB)
+    { 1040,  15 },   // <= 4 KiB  (64 KiB)
+    { 1056,   7 },   // <= 8 KiB  (64 KiB)
+    { 1064,   7 },   // <= 16 KiB (128 KiB)
+    { 1072,   7 },   // <= 32 KiB (256 KiB)
+};
+typedef struct { void *slots[FREED_SLOTS]; uint32_t next[FREED_CLASSES]; } ue_freed_ring_t;
+static unsigned freed_class(size_t n) {
+    if (n <= 16) return 0;
+    return (unsigned)(sizeof(unsigned) * 8 - 4 - (size_t)__builtin_clz((unsigned)(n - 1)));
+}
+static pthread_key_t g_freed_key;
+static pthread_once_t g_freed_once = PTHREAD_ONCE_INIT;
+static int g_freed_key_ready;
+static void freed_ring_destroy(void *arg) {
+    ue_freed_ring_t *r = arg;
+    if (g_zone) {
+        for (unsigned i = 0; i < FREED_SLOTS; i++) if (r->slots[i]) plat_zone_free(g_zone, r->slots[i]);
+    }
+    free(r);
+}
+static void freed_key_init(void) { g_freed_key_ready = pthread_key_create(&g_freed_key, freed_ring_destroy) == 0; }
+static ue_freed_ring_t *freed_ring_get(bool create) {
+    pthread_once(&g_freed_once, freed_key_init);
+    if (!g_freed_key_ready) return NULL;
+    ue_freed_ring_t *r = pthread_getspecific(g_freed_key);
+    if (!r && create) {
+        r = calloc(1, sizeof *r);
+        if (r && pthread_setspecific(g_freed_key, r) != 0) { free(r); r = NULL; }
+    }
+    return r;
+}
+static void ue_freed_drain_thread(void) {
+    ue_freed_ring_t *r = freed_ring_get(false);
+    if (!r) return;
+    pthread_setspecific(g_freed_key, NULL);
+    freed_ring_destroy(r);
+}
+static void release(void *p) {
+    if (!p) return;
+    check_freed(p, "freed");
+    size_t n = plat_malloc_size(p);
+    used(-(int64_t)n);
+    if (n <= FREED_MAX) {
+        ue_freed_ring_t *r = freed_ring_get(true);
+        if (r) {
+            unsigned c = freed_class(n);
+            unsigned i = k_freed_ring[c].off + (r->next[c]++ & k_freed_ring[c].mask);
+            void *old = r->slots[i];
+            r->slots[i] = p;
+            p = old;
+        }
+    }
+    if (p) plat_zone_free(g_zone, p);
+}
 static void *realloc_aligned(void *p, size_t n, uint32_t a) {
     if (!p) return alloc(n, a);
     if (!n) { release(p); return NULL; }
     size_t old = plat_malloc_size(p), alignment = align_of(n, a);
     if (free_check()) check_freed(p, "reallocated");
+    if (old <= FREED_MAX) {   // host realloc would free the old block before the caller's last read of it: move by hand, unless the block still fits
+        if (n <= old && (n > old / 2 || plat_malloc_good_size(n) >= old) && !((uintptr_t)p & (alignment - 1))) return p;
+        void *moved = alloc(n, a); if (!moved) return NULL;
+        memcpy(moved, p, old < n ? old : n); release(p); return moved;
+    }
     void *q = plat_zone_realloc(g_zone, p, n);
     if (!q) return NULL;
     used((int64_t)plat_malloc_size(q) - (int64_t)old);
     if (!((uintptr_t)q & (alignment - 1))) return q;   // still aligned: keep it
-    void *r = alloc(n, a); if (!r) return NULL;         // misaligned: move to a properly aligned block
+    void *r = alloc(n, a);
+    if (!r) {
+        if (q == p) return NULL;   // resized in place: the caller's pointer still holds its contents
+        die("Unreal heap: out of memory aligning a moved block (%zu bytes, alignment %zu, %.2f GB in use)", n, alignment, atomic_load(&g_used) / 1073741824.0);
+    }
     memcpy(r, q, old < n ? old : n); release(q); return r;
 }
 
@@ -115,7 +192,7 @@ static void *m_Malloc32(void *self, uint32_t n, uint32_t a) { return m_Malloc(se
 static void *m_Realloc32(void *self, void *p, uint32_t n, uint32_t a) { return m_Realloc(self, p, n, a); }
 static uint32_t m_QuantizeSize32(void *self, uint32_t n, uint32_t a) { (void)self; (void)a; size_t q = plat_malloc_good_size(n); return q > UINT32_MAX ? n : (uint32_t)q; }
 static bool m_GetAllocationSize32(void *self, void *p, uint32_t *out) { (void)self; if (!p) return false; *out = (uint32_t)plat_malloc_size(p); return true; }
-static void m_Trim(void *self, bool bTrimThreadCaches) { (void)self; (void)bTrimThreadCaches; plat_zone_trim(g_zone); }
+static void m_Trim(void *self, bool bTrimThreadCaches) { (void)self; (void)bTrimThreadCaches; ue_freed_drain_thread(); plat_zone_trim(g_zone); }
 static void m_Nothing(void *self) { (void)self; }   // the thread-local cache setup and teardown, DumpAllocatorStats
 static void *g_vt[NSLOT];
 static const char *g_what;
