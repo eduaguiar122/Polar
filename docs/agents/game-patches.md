@@ -136,7 +136,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Mewgenics](#mewgenics) | 0 | 10 | 0 | 0 | 2 | `build` → `game` ×2 |
 | [Minecraft Dungeons II](#minecraft-dungeons-ii) | 0 | 4 | 1 | 0 | 1 | `game`, `build` → `game` ×2 |
 | [Monster Hunter Rise](#monster-hunter-rise) | 0 | 0 | 0 | 0 | 1 | `build` → `engine` |
-| [MOUSE P.I. For Hire](#mouse-pi-for-hire) | 0 | 1 | 0 | 0 | 3 | `build` → `game` ×2 |
+| [MOUSE P.I. For Hire](#mouse-pi-for-hire) | 0 | 1 | 0 | 0 | 4 | `build` → `game` ×2 |
 | [NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst](#naruto-shippuden-ultimate-ninja-storm-3-full-burst) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS](#naruto-x-boruto-ultimate-ninja-storm-connections) | 0 | 0 | 6 | 0 | 0 | `game` |
 | [Need For Speed™ Hot Pursuit Remastered](#need-for-speed-hot-pursuit-remastered) | 1 | 0 | 0 | 0 | 5 | `build` → `game`, `build` → `engine` |
@@ -680,7 +680,8 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - gate 302 at `+0x1a62ca8`: camera aspect division (fdiv s1,s1,s10, twice the camera aspect over the info field; perspective arm of the projection builder); dividend s1 scaled so the aspect becomes the picture shape
   - host [mouse_wide.c:20](../../dm/host/android/mouse_wide.c#L20): build check
   - host [hle_fpslock.c:101](../../dm/host/hle_fpslock.c#L101): engine frame limit set to fps_target: Unity targetFrameRate
-  - host [hle_fpslock.c:394](../../dm/host/hle_fpslock.c#L394): build check
+  - host [hle_fpslock.c:414](../../dm/host/hle_fpslock.c#L414): build check
+  - host [hle_fpslock.c:511](../../dm/host/hle_fpslock.c#L511): build check
 
 ### NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
 
