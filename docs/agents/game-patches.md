@@ -680,8 +680,8 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - gate 302 at `+0x1a62ca8`: camera aspect division (fdiv s1,s1,s10, twice the camera aspect over the info field; perspective arm of the projection builder); dividend s1 scaled so the aspect becomes the picture shape
   - host [mouse_wide.c:20](../../dm/host/android/mouse_wide.c#L20): build check
   - host [hle_fpslock.c:101](../../dm/host/hle_fpslock.c#L101): engine frame limit set to fps_target: Unity targetFrameRate
-  - host [hle_fpslock.c:414](../../dm/host/hle_fpslock.c#L414): build check
-  - host [hle_fpslock.c:522](../../dm/host/hle_fpslock.c#L522): build check
+  - host [hle_fpslock.c:415](../../dm/host/hle_fpslock.c#L415): build check
+  - host [hle_fpslock.c:523](../../dm/host/hle_fpslock.c#L523): build check
 
 ### NARUTO SHIPPUDEN™: Ultimate Ninja® STORM 3 Full Burst
 

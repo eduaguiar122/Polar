@@ -373,10 +373,10 @@ static void unity_vsync_restore(const char *src) {
 static uint64_t mouse_id_to_managed(uint8_t *mbase, int32_t id) {
     if (!id) return 0;
     uint64_t tbl = 0, entries = 0; uint32_t mask = 0;
-    if (!rd((uint64_t)(uintptr_t)(mbase + 0xd41cc10), &tbl, sizeof tbl) || !tbl) return 0;
+    if (!rd((uint64_t)(uintptr_t)(mbase + 0xd41fc10), &tbl, sizeof tbl) || !tbl) return 0;
     if (!rd(tbl, &entries, sizeof entries) || !entries || !rd(tbl + 8, &mask, sizeof mask) || !mask) return 0;
-    uint32_t h = (uint32_t)id * 0x9e3779b1u, tag = h & ~3u, slot = h & mask;
-    for (int step = 0; step < 64; step++) {
+    uint32_t h = (uint32_t)id * 0x9e3779b1u, tag = h & ~3u, slot = h & mask, step = 8u;
+    for (int i = 0; i < 64; i++) {
         uint64_t ent = entries + 3ull * (uint64_t)slot;
         uint32_t etag = 0; int32_t eid = 0;
         if (!rd(ent, &etag, sizeof etag)) return 0;
@@ -387,7 +387,8 @@ static uint64_t mouse_id_to_managed(uint8_t *mbase, int32_t id) {
             if (!rd(nat + 24, &man, sizeof man)) return 0;
             return man;
         }
-        slot = (slot + 8u) & mask;
+        slot = (slot + step) & mask;
+        step += 8u;
     }
     return 0;
 }
