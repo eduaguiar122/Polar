@@ -2755,7 +2755,7 @@ uint32_t *vka_spv_safe_fdiv(const uint32_t *w, size_t nw, size_t *out_nw, int *c
     if (!bt) bt = mk_bt; if (!fzero) fzero = mk_zero; if (!ftiny) ftiny = mk_tiny;
     for (size_t k = 0; k < ns; k++) if (site_is_vec[k]) {
         uint32_t itype = w[sites[k] + 1];
-        bt_vec[itype] = nb++;          // OpTypeVector(OpTypeBool, N)
+        if (!bt_vec[itype]) bt_vec[itype] = nb++;   // OpTypeVector(OpTypeBool, N), one per distinct float vector type
         fz_comp[k] = nb++;             // vector fzero composite
         ft_comp[k] = nb++;             // vector ftiny composite
     }
@@ -2769,32 +2769,36 @@ uint32_t *vka_spv_safe_fdiv(const uint32_t *w, size_t nw, size_t *out_nw, int *c
             if (mk_bt) { uint32_t x[2] = {2u << 16 | OpTypeBool, bt}; if (!put_n(&o, x, 2)) goto oom; }
             if (mk_zero) { uint32_t x[4] = {4u << 16 | OpConstant, ftype, fzero, 0}; if (!put_n(&o, x, 4)) goto oom; }
             if (mk_tiny) { uint32_t x[4] = {4u << 16 | OpConstant, ftype, ftiny, 0x00800000u}; if (!put_n(&o, x, 4)) goto oom; }
-            // Emit OpTypeVector(OpTypeBool, N) + vector composites for each vector site
+            // Emit OpTypeVector(OpTypeBool, N) once per distinct float vector type, plus composites per site
+            uint8_t *bt_emitted = calloc(bound, 1);
+            if (!bt_emitted) goto oom;
             for (size_t k = 0; k < ns; k++) if (site_is_vec[k]) {
                 uint32_t itype = w[sites[k] + 1];
                 uint32_t bvec = bt_vec[itype];
                 uint8_t ncomp = vcomp[itype];
-                if (bvec) {
+                if (bvec && !bt_emitted[itype]) {
+                    bt_emitted[itype] = 1;
                     uint32_t y[4] = {4u << 16 | OpTypeVector, bvec, bt, ncomp};   // OpTypeVector result=bvec type=bt
-                    if (!put_n(&o, y, 4)) goto oom;
+                    if (!put_n(&o, y, 4)) { free(bt_emitted); goto oom; }
                 }
                 // fz_comp[k]: OpConstantComposite(itype, fzero, fzero, ...)
                 uint32_t *cc = malloc((size_t)(3 + ncomp) * 4);
-                if (!cc) goto oom;
+                if (!cc) { free(bt_emitted); goto oom; }
                 cc[0] = (uint32_t)((3 + ncomp) << 16 | OpConstantComposite);
                 cc[1] = itype; cc[2] = fz_comp[k];
                 for (uint8_t c = 0; c < ncomp; c++) cc[3 + c] = fzero;
-                if (!put_n(&o, cc, 3 + ncomp)) { free(cc); goto oom; }
+                if (!put_n(&o, cc, 3 + ncomp)) { free(cc); free(bt_emitted); goto oom; }
                 free(cc);
                 // ft_comp[k]: OpConstantComposite(itype, ftiny, ftiny, ...)
                 cc = malloc((size_t)(3 + ncomp) * 4);
-                if (!cc) goto oom;
+                if (!cc) { free(bt_emitted); goto oom; }
                 cc[0] = (uint32_t)((3 + ncomp) << 16 | OpConstantComposite);
                 cc[1] = itype; cc[2] = ft_comp[k];
                 for (uint8_t c = 0; c < ncomp; c++) cc[3 + c] = ftiny;
-                if (!put_n(&o, cc, 3 + ncomp)) { free(cc); goto oom; }
+                if (!put_n(&o, cc, 3 + ncomp)) { free(cc); free(bt_emitted); goto oom; }
                 free(cc);
             }
+            free(bt_emitted);
         }
         if (si < ns && sites[si] == i) {
             uint32_t d = w[i + 4], num = w[i + 3], res = w[i + 2], *r = ids + si * 7;

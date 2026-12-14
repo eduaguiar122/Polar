@@ -2821,7 +2821,7 @@ static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], in
                 mi_gens_ok = 1;
             }
             if (g_wk_tex_hit[st] && g_wk_prev[st].mi_ok && g_wk_prev[st].mi_tgen == mi_tgen_now &&
-                g_wk_prev[st].mi_twgen == mi_twgen_now && g_wk_prev[st].mi_fr == mi_fr_now && !has_bc) {
+                g_wk_prev[st].mi_twgen == mi_twgen_now && g_wk_prev[st].mi_fr == mi_fr_now && !has_bc && !has_tbuf) {
                 skip_loop = 1;
             }
         }
@@ -4960,7 +4960,10 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         }
     }
     disp_count(sh[5]->key, dp->caller, dp->ind ? 0 : (uint64_t)(dp->x > 0 ? dp->x : 0) * (uint64_t)(dp->y > 0 ? dp->y : 0) * (uint64_t)(dp->z > 0 ? dp->z : 0));
-    if (sb || vka_nan_on() || VKA_ENV("DM_VK_DISPATCH_ORDER", 0)) vka_barrier(g_cb);   // (a spill: frees the shared memory spill buffer for the next dispatch)
+    // Anvil's indirect culling initializer (31f233eeb98fea35) clears instance counts through an R32F buffer image
+    // before c221fd01f1212d68 atomically adds visible instances through R32UI without an NVN barrier between them
+    // (upstream nxnative anvil_indirect_count_barrier); order it here so a late clear cannot zero the indirect counts.
+    if (sb || vka_nan_on() || VKA_ENV("DM_VK_DISPATCH_ORDER", 0) || sh[5]->key == 0x31f233eeb98fea35ull) vka_barrier(g_cb);   // (a spill: frees the shared memory spill buffer for the next dispatch)
     else {   // "Dispatch order": recorded before the next GPU work that is not a dispatch, unless a barrier comes first
         VkCommandBuffer was = atomic_exchange(&vka_disp_pend, g_cb);
         if (was == g_cb) g_disp_saved++;   // the one the dispatch before this one left: never recorded
