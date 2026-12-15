@@ -686,18 +686,21 @@ $(B)/t_net: t_net.c $(NET_SRC) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_net.c ../hle_net_backend.c ../hle_net_resolve.c -lpthread
 $(B)/t_ldn: t_ldn.c ../hle_ldn.c ../hle_coop.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_ldn.c -lpthread
+$(B)/t_lan_discovery: t_lan_discovery.c ../lan_discovery.c ../dm_lan_peers.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_lan_discovery.c -lpthread
 QEMU ?=
 .PHONY: net-eventfd net-loopback net-coop run-net
 net-eventfd: $(B)/t_net_eventfd
 	$(B)/t_net_eventfd
 net-loopback: $(B)/t_net_loopback
 	$(B)/t_net_loopback
-run-net: $(B)/t_net_loopback $(B)/t_net_eventfd $(B)/t_net $(B)/t_ldn
+run-net: $(B)/t_net_loopback $(B)/t_net_eventfd $(B)/t_net $(B)/t_ldn $(B)/t_lan_discovery
 	$(QEMU) $(B)/t_net_loopback
 	$(QEMU) $(B)/t_net_eventfd
 	$(QEMU) $(B)/t_net
 	$(QEMU) $(B)/t_net --online
 	$(QEMU) $(B)/t_ldn
+	$(QEMU) $(B)/t_lan_discovery
 net-coop: $(B)/t_net_coop
 	$(B)/t_net_coop unset
 	$(B)/t_net_coop off

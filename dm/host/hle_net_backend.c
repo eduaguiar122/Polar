@@ -209,8 +209,8 @@ static unsigned net_peer_interface_scan(uint32_t addr) {
 static unsigned net_peer_interface(uint32_t addr) {
     if (net_loopback(addr)) return net_lo0();
     const dm_lan_hooks_t *h = net_lan_hooks();
-    if (h && h->peer_interface) return h->peer_interface(addr);
-    return net_peer_interface_scan(addr);
+    unsigned index = h && h->peer_interface ? h->peer_interface(addr) : 0;
+    return index ? index : net_peer_interface_scan(addr);   // a hook that does not know this address (a manual peer) still gets the interface scan
 }
 // Manual peers (DM_LAN_PEERS): comma/semicolon/space separated IPv4s, read once with the mode. No discovery hooks are registered in Phase 1, so this is the peer roster;
 // a typed address is admitted only where its interface check passes at send/scan time.
@@ -234,10 +234,14 @@ static void net_read_manual_peers(void) {
 }
 static size_t net_peer_addresses(uint32_t *out, size_t capacity) {
     const dm_lan_hooks_t *h = net_lan_hooks();
-    if (h && h->peer_addresses) return h->peer_addresses(out, capacity);
-    pthread_once(&g_manual_once, net_read_manual_peers);
-    size_t n = g_manual_count < capacity ? g_manual_count : capacity;
-    if (out) memcpy(out, g_manual_peers, n * sizeof *out);
+    size_t n = h && h->peer_addresses ? h->peer_addresses(out, capacity) : 0;
+    pthread_once(&g_manual_once, net_read_manual_peers);   // manual peers merge with discovered ones, never replaced by them
+    for (size_t i = 0; i < g_manual_count && n < capacity; i++) {
+        uint32_t ip = g_manual_peers[i];
+        size_t k = 0;
+        while (k < n && out && out[k] != ip) k++;
+        if (k == n) { if (out) out[n] = ip; n++; }
+    }
     return n;
 }
 // Merge discovered/manual LAN peers with active LDN room members (deduplicated) for UDP broadcast fanout.
