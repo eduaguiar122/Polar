@@ -712,6 +712,7 @@ int vka_classic_rp(void);   // DM_VK_CLASSIC_RP: the game's passes as VkRenderPa
 VkRenderPass vka_rp_compat(const VkFormat *cf, uint32_t n, VkFormat df, VkFormat sf, uint32_t samples);   // a render pass pipelines of those targets are made against
 int vka_state_op(vka_dstate *d, uint32_t op, const void *a);   // 1 = a state record, taken
 // The render pass the draws of a submission go into: opened at a draw, closed by anything that is not a draw or state (vka_rp_end), and by a new SET_RT
+enum { VKA_NSLOT = 32 };   // command-buffer slots in flight (vka_exec.c) and per-slot descriptor pools (vka_draw.c): one shared value so the two can never drift (exec waits for a slot's fence before reusing it; draw resets that slot's descriptor pools at sub-begin on the same guarantee). Must stay <= 64 (vka_exec.c's g_rc_subf[64] done-invariant)
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot);    // the slot's per-draw descriptor sets are free again (its last fence is done)
 void vka_rp_end(void);
 int vka_rp_split_ok(const p_set_rt *rt, int has_rt);
