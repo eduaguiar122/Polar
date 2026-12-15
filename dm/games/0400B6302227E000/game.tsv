@@ -14,7 +14,7 @@ app_category	public.app-category.role-playing-games
 pad_layout	full
 
 # ---- Versions ----
-# the display version is not in the .nup (no control package, no version record in the meta blocks); the update's NCM version stands in
+# the display version is not in the .nup (no control package, no version record in the meta blocks); upstream's inbox captures report 1.0, and the update's NCM version stands in
 build	v196608	v196608	main=31f9455b517fe8368243ce1d226e462a	subsdk0=5cc1f9acaf624d2a13b3cb69d8132d05	sdk=32a9ac1480a6f0e9e2e8a813ae9cd731
 package	v196608
 shader_versions	v196608
@@ -22,15 +22,19 @@ shader_versions	v196608
 # ---- Files ----
 modules	main subsdk0 sdk
 romfs_marker	Elliot/Content/Paks/Elliot-Switch2.ucas
-zip_store	.pak:.utoc:.ucas
+zip_store	.pak:.ttf:.txt:.ucas:.utoc:.metallib
 
 # ---- Memory ----
-# The NPDM declares 64 MB of system resource (virtual address memory). Unreal's nninitStartup reserves a 62 GB address region and its FMallocBinned3 takes 37 GB of it, so a 64 GB alias region for the bring-up (dm/games/profile_guess.py's Unreal rule; the rewriter cuts the allocator in any Unreal 4/5 main, dm/tools/ue_malloc.py / ue_region.py). Provisional, not measured: refine on a real boot.
-mem_reserve	0x1028000000
-mem_alias	0x1000000000
+# The NPDM declares 64 MB of system resource (virtual address memory). Unreal's 62 GB engine reservation and FMallocBinned3 are handled by the shared Unreal matchers (dm/tools/ue_malloc.py / ue_region.py). Measured upstream on the Mac: alias usage reached +3.75 GB during the opening and Eastern Hucarea gameplay, within this 4.375 GB alias region; adopted from upstream nxnative's profile. Unmeasured on Android: refine on a phone run.
+mem_reserve	0x140000000
+mem_alias	0x118000000
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x4000000
+
+# ---- Graphics ----
+# The game selects near-zero depth through nvnDeviceSetDepthMode at boot (measured upstream on the Mac); offline pipeline bases use main0_z.
+depth_mode	zero
 
 # ---- Shader split (shader_split.py) ----
 # UE5.6.1 IoStore shader libraries in Elliot-Switch2.utoc (global.ucas and the game container), NVN2 records
