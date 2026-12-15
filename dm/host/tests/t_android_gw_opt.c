@@ -1,11 +1,38 @@
 // The gw re-upload scan helpers (dm/gfx/vk_android/vka_gw_opt.h; vka_tex.c vka_tex_prepare):
 // landed-range coalescing keeps the max seq of merged writes; the skip decision uploads whenever
-// a write is pending, prefers the exact Tier 1 memcmp, then the Tier 2 content hash.
+// a write is pending, prefers the exact Tier 1 memcmp, then the Tier 2 content hash; the adaptive
+// Tier 2 backoff (streak/cooldown/probe for >64 KiB textures) follows its bounded schedule.
 #include <stdio.h>
 #include "../../gfx/vk_android/vka_gw_opt.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+// The adaptive-backoff Tier 2 check as vka_tex_prepare drives it: decide (decrement at most once a
+// frame); SKIP_HASH re-uploads without hashing and stores no baseline (hash_ok stays 0); PROBE_HASH
+// re-uploads and hashes a fresh baseline (the streak is untouched there — the next HASH check compares
+// against it); HASH with no baseline uploads and stores one (no mismatch proved, streak untouched);
+// HASH changed bumps the streak (arming the cooldown at the trigger, which also drops the baseline the
+// upload would store), HASH unchanged resets streak and cooldown and skips the upload.
+typedef struct { uint8_t streak, cool; uint64_t last; int hash_ok; } gw_sim;
+static int gw_sim_check(gw_sim *s, uint64_t bytes, int adapt, uint64_t fr, int changed, int *did_hash) {
+    int dec = vka_gwo_dyn_decide(bytes, adapt, &s->cool, &s->last, fr);
+    *did_hash = 0;
+    if (dec == VKA_GWO_DYN_SKIP_HASH) { s->hash_ok = 0; return 1; }
+    if (dec == VKA_GWO_DYN_PROBE_HASH) { *did_hash = 1; s->hash_ok = 1; return 1; }
+    *did_hash = 1;
+    if (!s->hash_ok) { s->hash_ok = 1; return 1; }
+    if (changed) {
+        if (vka_gwo_dyn_eligible(bytes, adapt)) {   // (ineligible textures never bump the streak)
+            s->streak = vka_gwo_dyn_streak_add(s->streak);
+            if (s->streak >= VKA_GWO_DYN_STREAK_TRIG) { s->cool = vka_gwo_dyn_cooldown(s->streak); s->last = fr; }
+        }
+        if (s->cool) s->hash_ok = 0;   // the upload while cooling stores no baseline (gw_hash_store)
+        return 1;
+    }
+    s->streak = 0; s->cool = 0;
+    return 0;
+}
 
 static void expect(const vka_gwo_range *r, int i, uint64_t lo, uint64_t hi, uint64_t seq) {
     CHECK(r[i].lo == lo && r[i].hi == hi && r[i].seq == seq, "range %d = [%#llx,%#llx] seq %llu, want [%#llx,%#llx] seq %llu",
@@ -67,6 +94,74 @@ int main(void) {
     CHECK(vka_gwo_decide(0, 0, 0, 1, 0) == VKA_GWO_UPLOAD, "hash differs");
     CHECK(vka_gwo_decide(0, 0, 0, 0, 0) == VKA_GWO_UPLOAD, "neither proof");
     CHECK(vka_gwo_decide(0, 1, 0, 0, 1) == VKA_GWO_UPLOAD, "hash_eq without hash_ok ignored");
+
+    // Adaptive Tier 2 backoff (DM_VK_GW_UNCHANGED_SKIP, vka_gwo_dyn_*): schedule, eligibility, streak, state machine
+    CHECK(VKA_GWO_DYN_MIN_BYTES == 65536, "dyn min bytes %d", VKA_GWO_DYN_MIN_BYTES);
+    CHECK(VKA_GWO_DYN_STREAK_TRIG == 3, "dyn trigger %d", VKA_GWO_DYN_STREAK_TRIG);
+    CHECK(vka_gwo_dyn_cooldown(0) == 0 && vka_gwo_dyn_cooldown(1) == 0 && vka_gwo_dyn_cooldown(2) == 0, "cooldown below trigger");
+    CHECK(vka_gwo_dyn_cooldown(3) == 4, "cooldown streak 3 -> 4");
+    CHECK(vka_gwo_dyn_cooldown(4) == 8, "cooldown streak 4 -> 8");
+    CHECK(vka_gwo_dyn_cooldown(5) == 16, "cooldown streak 5 -> 16");
+    CHECK(vka_gwo_dyn_cooldown(6) == 32 && vka_gwo_dyn_cooldown(7) == 32 && vka_gwo_dyn_cooldown(255) == 32, "cooldown capped at 32");
+    CHECK(!vka_gwo_dyn_eligible(65536, 1) && !vka_gwo_dyn_eligible(65535, 1) && !vka_gwo_dyn_eligible(1, 1), "<= 64 KiB never eligible");
+    CHECK(vka_gwo_dyn_eligible(65537, 1) && vka_gwo_dyn_eligible(1ull << 20, 1), "> 64 KiB eligible when adapt on");
+    CHECK(!vka_gwo_dyn_eligible(1ull << 20, 0), "adapt off (DM_VK_GW_UNCHANGED_SKIP=0): never eligible");
+    CHECK(vka_gwo_dyn_streak_add(0) == 1 && vka_gwo_dyn_streak_add(2) == 3 && vka_gwo_dyn_streak_add(254) == 255 && vka_gwo_dyn_streak_add(255) == 255, "streak saturates at 255");
+    {   // a small texture (or adapt off) hashes normally and its would-be cooldown state is untouched
+        uint8_t cool = 4; uint64_t last = 10;
+        CHECK(vka_gwo_dyn_decide(65536, 1, &cool, &last, 11) == VKA_GWO_DYN_HASH && cool == 4 && last == 10, "64 KiB textures never cool down");
+        CHECK(vka_gwo_dyn_decide(1ull << 20, 0, &cool, &last, 11) == VKA_GWO_DYN_HASH && cool == 4 && last == 10, "adapt off never cools down");
+        cool = 0; last = 7;
+        CHECK(vka_gwo_dyn_decide(1ull << 20, 1, &cool, &last, 99) == VKA_GWO_DYN_HASH && cool == 0 && last == 7, "no cooldown: hash, state untouched");
+    }
+    {   // full walk: 3 mismatches arm 4; cooling skips hashing (one decrement per frame however often asked;
+        // the upload stores no baseline, hash_ok 0); the frame the cooldown reaches 0 probes (the re-upload
+        // hashes a fresh baseline; repeated asks stay PROBE); a mismatch there re-arms 8, then 16, then 32;
+        // a match after a probe resets streak/cool to 0.
+        gw_sim s = {0, 0, 0, 1}; int dh = 0;
+        const uint64_t big = 1ull << 20;
+        CHECK(gw_sim_check(&s, big, 1, 1, 1, &dh) == 1 && dh && s.streak == 1 && s.cool == 0 && s.hash_ok, "mismatch 1: streak 1, still hashing/storing");
+        CHECK(gw_sim_check(&s, big, 1, 2, 1, &dh) == 1 && dh && s.streak == 2 && s.cool == 0 && s.hash_ok, "mismatch 2: streak 2");
+        CHECK(gw_sim_check(&s, big, 1, 3, 1, &dh) == 1 && dh && s.streak == 3 && s.cool == 4 && s.last == 3 && !s.hash_ok, "mismatch 3: streak 3 arms cooldown 4, no baseline stored");
+        CHECK(gw_sim_check(&s, big, 1, 4, 1, &dh) == 1 && !dh && s.streak == 3 && s.cool == 3 && !s.hash_ok, "cooling frame 4: skip hash, cool 3");
+        CHECK(gw_sim_check(&s, big, 1, 4, 1, &dh) == 1 && !dh && s.cool == 3, "same frame again: no second decrement");
+        CHECK(gw_sim_check(&s, big, 1, 5, 0, &dh) == 1 && !dh && s.cool == 2, "cooling frame 5: skip (even unchanged), cool 2");
+        CHECK(gw_sim_check(&s, big, 1, 6, 1, &dh) == 1 && !dh && s.cool == 1, "cooling frame 6: skip hash, cool 1");
+        CHECK(gw_sim_check(&s, big, 1, 7, 1, &dh) == 1 && dh && s.cool == 0 && s.streak == 3 && s.hash_ok, "probe frame 7: cool 0, re-upload hashes a fresh baseline");
+        CHECK(gw_sim_check(&s, big, 1, 7, 1, &dh) == 1 && dh && s.cool == 0 && s.hash_ok, "probe frame repeated: still probe, still hashes");
+        CHECK(gw_sim_check(&s, big, 1, 8, 1, &dh) == 1 && dh && s.streak == 4 && s.cool == 8 && s.last == 8 && !s.hash_ok, "mismatch after probe: streak 4 arms 8");
+        for (uint64_t f = 9; f <= 15; f++) {   // 7 frames: cool 8 -> 1, all skipping
+            CHECK(gw_sim_check(&s, big, 1, f, 1, &dh) == 1 && !dh, "cooling (8) frame %llu skips", (unsigned long long)f);
+        }
+        CHECK(s.cool == 1, "cooldown 8 down to 1 after frames 9..15 (cool %d)", s.cool);
+        CHECK(gw_sim_check(&s, big, 1, 16, 1, &dh) == 1 && dh && s.cool == 0 && s.hash_ok, "probe after cooldown 8 re-baselines");
+        CHECK(gw_sim_check(&s, big, 1, 17, 1, &dh) == 1 && dh && s.streak == 5 && s.cool == 16 && s.last == 17 && !s.hash_ok, "mismatch after probe: streak 5 arms 16");
+        for (uint64_t f = 18; f <= 32; f++) gw_sim_check(&s, big, 1, f, 1, &dh);
+        CHECK(s.cool == 1, "cooldown 16 down to 1 after frames 18..32 (cool %d)", s.cool);
+        CHECK(gw_sim_check(&s, big, 1, 33, 1, &dh) == 1 && dh && s.cool == 0 && s.hash_ok, "probe after cooldown 16 re-baselines");
+        CHECK(gw_sim_check(&s, big, 1, 34, 1, &dh) == 1 && dh && s.streak == 6 && s.cool == 32 && s.last == 34 && !s.hash_ok, "mismatch after probe: streak 6 arms 32 (cap)");
+        for (uint64_t f = 35; f <= 65; f++) gw_sim_check(&s, big, 1, f, 0, &dh);   // stable bytes still re-upload while cooling
+        CHECK(s.cool == 1 && s.streak == 6, "cooldown 32 down to 1 after frames 35..65 (cool %d streak %d)", s.cool, s.streak);
+        CHECK(gw_sim_check(&s, big, 1, 66, 0, &dh) == 1 && dh && s.streak == 6 && s.cool == 0 && s.hash_ok, "probe after cooldown 32 re-baselines");
+        CHECK(gw_sim_check(&s, big, 1, 67, 0, &dh) == 0 && dh && s.streak == 0 && s.cool == 0 && s.hash_ok, "match after probe: streak/cool reset, upload skipped");
+        CHECK(gw_sim_check(&s, big, 1, 68, 0, &dh) == 0 && dh && s.streak == 0 && s.cool == 0, "still matching: hash-checks skip");
+    }
+    {   // mid-streak match resets before any cooldown; no baseline hashes/stores without proving a mismatch;
+        // small textures and adapt-off never arm one
+        gw_sim s = {0, 0, 0, 1}; int dh = 0;
+        gw_sim_check(&s, 1ull << 20, 1, 1, 1, &dh);
+        gw_sim_check(&s, 1ull << 20, 1, 2, 1, &dh);
+        CHECK(s.streak == 2 && s.cool == 0, "two mismatches: streak 2");
+        CHECK(gw_sim_check(&s, 1ull << 20, 1, 3, 0, &dh) == 0 && s.streak == 0 && s.cool == 0, "match at streak 2 resets to 0");
+        gw_sim nobase = {2, 0, 0, 0};
+        CHECK(gw_sim_check(&nobase, 1ull << 20, 1, 4, 1, &dh) == 1 && dh && nobase.streak == 2 && nobase.hash_ok, "no baseline: upload stores one, streak untouched");
+        gw_sim small = {0, 0, 0, 1};
+        for (uint64_t f = 1; f <= 6; f++) gw_sim_check(&small, 65536, 1, f, 1, &dh);
+        CHECK(small.streak == 0 && small.cool == 0 && small.hash_ok, "64 KiB texture mismatching every frame never cools down");
+        gw_sim off = {0, 0, 0, 1};
+        for (uint64_t f = 1; f <= 6; f++) gw_sim_check(&off, 1ull << 20, 0, f, 1, &dh);
+        CHECK(off.streak == 0 && off.cool == 0 && off.hash_ok, "adapt off: streak never arms (hash every frame)");
+    }
     printf("t_android_gw_opt: %d failures\n", fails);
     return fails != 0;
 }

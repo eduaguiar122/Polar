@@ -44,3 +44,41 @@ static inline int vka_gwo_decide(int has_pending, int has_last_mem, int memcmp_e
     if (hash_ok && hash_eq) return VKA_GWO_SKIP_HASH;
     return VKA_GWO_UPLOAD;
 }
+
+// Adaptive Tier 2 hash backoff for large dynamic gw textures (vka_tex.c vka_tex_prepare, gated by
+// DM_VK_GW_UNCHANGED_SKIP): a texture whose storage hash mismatches on VKA_GWO_DYN_STREAK_TRIG consecutive
+// checks is no longer hashed in full every time a gw lands; it is re-uploaded unhashed (gw_hash_ok stays 0)
+// until the cooldown runs out, then one probe re-upload stores a fresh baseline. Pure state machine,
+// mirroring vktb_dyn_* in vka_tbuf_hash.h (unit-tested in t_android_gw_opt.c); the caller keeps the state
+// (gw_dyn_streak/gw_dyn_cool/gw_dyn_fr on the vka_img, under g_tmu) and acts on the decision. fr is the
+// caller's frame counter (vka_frame()+1 in vka_tex_prepare, never 0).
+enum { VKA_GWO_DYN_MIN_BYTES = 65536 };   // textures <= 64 KiB never enter cooldown (their scan is cheap)
+enum { VKA_GWO_DYN_STREAK_TRIG = 3 };     // consecutive mismatches that trigger a cooldown
+enum { VKA_GWO_DYN_HASH = 0, VKA_GWO_DYN_SKIP_HASH = 1, VKA_GWO_DYN_PROBE_HASH = 2 };   // vka_gwo_dyn_decide outcomes
+static inline int vka_gwo_dyn_eligible(uint64_t bytes, int adapt_on) {   // may this texture enter/serve cooldown?
+    return adapt_on && bytes > (uint64_t)VKA_GWO_DYN_MIN_BYTES;
+}
+static inline uint8_t vka_gwo_dyn_cooldown(uint8_t streak) {   // bounded exponential schedule
+    if (streak < VKA_GWO_DYN_STREAK_TRIG) return 0;
+    if (streak == 3) return 4;
+    if (streak == 4) return 8;
+    if (streak == 5) return 16;
+    return 32;
+}
+static inline uint8_t vka_gwo_dyn_streak_add(uint8_t streak) {   // saturating increment on a mismatched check
+    return streak == 255u ? 255u : (uint8_t)(streak + 1u);
+}
+// One pending check's cooldown step: *cool/*last_fr are the caller's state (updated in place when the
+// cooldown is decremented), fr the current frame. At most one decrement per frame (guarded by *last_fr),
+// however often this is called within it. Returns VKA_GWO_DYN_HASH when hashing should run normally (no
+// cooldown, ineligible texture, or adapt off), VKA_GWO_DYN_SKIP_HASH while cooling (the caller re-uploads
+// without hashing or storing a hash), and VKA_GWO_DYN_PROBE_HASH on the frame the cooldown reaches 0 (the
+// caller re-uploads and stores a fresh baseline there; repeated calls in that same frame stay PROBE). A
+// later HASH check that matches resets streak and cooldown (the caller zeroes both).
+static inline int vka_gwo_dyn_decide(uint64_t bytes, int adapt_on, uint8_t *cool, uint64_t *last_fr, uint64_t fr) {
+    if (!vka_gwo_dyn_eligible(bytes, adapt_on)) return VKA_GWO_DYN_HASH;
+    if (!*cool)   // never cooling hashes normally; cooling that expired this frame (*last_fr == fr, set by the
+        return (*last_fr && *last_fr == fr) ? VKA_GWO_DYN_PROBE_HASH : VKA_GWO_DYN_HASH;   // decrement) probes again if asked twice in it
+    if (*last_fr != fr) { *last_fr = fr; (*cool)--; }
+    return *cool ? VKA_GWO_DYN_SKIP_HASH : VKA_GWO_DYN_PROBE_HASH;
+}

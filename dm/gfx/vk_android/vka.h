@@ -340,7 +340,8 @@ typedef struct vka_img {
     uint64_t edge_h[2]; int edged; uintptr_t edge_blk;   // the dirty block size the edge hashes were taken under (nvn_dirty_block_bytes at capture; 0/page before blocks): edged only counts at the same block size (vka_tex.c)
     uint64_t hash;           // DM_VK_NANSCAN: a hash of the storage at the last upload (vka_tex_id_check)
     uint64_t gw_seen; int from_mem; uint64_t head, up_fence; uint8_t *snap;   // head, up_fence: DM_VK_NANSCAN's storage watch   // the newest GPU write into guest memory its last upload included (vka_tex.c gw_t); content from guest storage (ST_TRACK / ST_FILL)
-    uint64_t gw_hash; uint8_t gw_hash_ok;   // DM_VK_GW_UNCHANGED_SKIP: hash of the storage bytes at the last upload (vka_tex.c upload_tracked/upload_fill); 0 = none stored (sparse, or none uploaded yet)
+    uint64_t gw_hash, gw_head_hash; uint8_t gw_hash_ok;   // DM_VK_GW_UNCHANGED_SKIP: hash of the storage bytes at the last upload and its first+last 64 bytes (vka_tex.c upload_tracked/upload_fill); gw_hash_ok 0 = none stored (sparse, or none uploaded yet); a head mismatch fast-rejects Tier 2 without a full scan
+    uint8_t gw_dyn_streak, gw_dyn_cool; uint64_t gw_dyn_fr;   // DM_VK_GW_UNCHANGED_SKIP adaptive backoff for >64 KiB gw textures (vka_gw_opt.h vka_gwo_dyn_*; under g_tmu): consecutive Tier 2 mismatches, the cooldown left, the frame it was last decremented in (vka_frame()+1)
     uint8_t *last_mem, *last_lin; uint32_t last_mem_sz, last_lin_sz;   // DM_VK_TEX_UNCHANGED_SKIP: exact last-uploaded bytes for <=128 KiB pure CPU-uploaded textures (memcmp skip)
     vka_reg_cache *reg_cache;                                           // DM_VK_TEX_REG_DEDUP: per-slice/rect hashes for multi-layer/sub-rect WriteTexels deduplication
     vka_hot_st hot;   // DM_VK_TEX_HOT_PROMOTE/DEMOTE: sliding-window promotion & dirty-span polling without mprotect fault storms

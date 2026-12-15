@@ -19,6 +19,10 @@ build	v196608	v196608	main=31f9455b517fe8368243ce1d226e462a	subsdk0=5cc1f9acaf62
 package	v196608
 shader_versions	v196608
 
+# ---- Frame rate ----
+# 30 fps target on Android, device-verified on a Realme RMX3371 (Snapdragon 870 / Adreno 650): in 3D gameplay the GPU busy fits the 33.3 ms budget at this target (DM_UE_PERF and view-distance stay a player choice in the launcher). DM_FPS_TARGET overrides.
+fps_target	30
+
 # ---- Files ----
 modules	main subsdk0 sdk
 romfs_marker	Elliot/Content/Paks/Elliot-Switch2.ucas
@@ -35,6 +39,8 @@ sys_resource	0x4000000
 # ---- Graphics ----
 # The game selects near-zero depth through nvnDeviceSetDepthMode at boot (measured upstream on the Mac); offline pipeline bases use main0_z.
 depth_mode	zero
+# Keep large block-compressed textures without their finest mip level in RAM (device-verified on a Realme RMX3371 / Snapdragon 870 / Adreno 650), cutting texture RAM and bandwidth within 8 GB. DM_VK_TEX_SOFT=0 turns it off.
+tex_soft	on
 
 # ---- Shader split (shader_split.py) ----
 # UE5.6.1 IoStore shader libraries in Elliot-Switch2.utoc (global.ucas and the game container), NVN2 records
