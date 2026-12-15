@@ -13,8 +13,9 @@ app_category	public.app-category.games
 # ---- Versions ----
 build	v196608	1.0.3	main=104db32fd10e753898d3957264a24c08	subsdk0=d0f13015e5badf2243d60a2bc9b978dd	sdk=3644a6760469451cabc99f00c540acc2
 build	v327680	1.0.5	main=c33bba0dd553dc5ccce667f61d9856c0	subsdk0=d0f13015e5badf2243d60a2bc9b978dd	sdk=3644a6760469451cabc99f00c540acc2
-package	v196608
-shader_versions	v196608
+package	v327680
+# the shader tables (shader_map.tsv and companions) are this version's, generated from the 1.0.5 dump above with shader_split.py (32,102 shaders)
+shader_versions	v327680
 
 # ---- Files ----
 # every module main imports from
