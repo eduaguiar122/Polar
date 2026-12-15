@@ -45,6 +45,17 @@ static inline int vka_gwo_decide(int has_pending, int has_last_mem, int memcmp_e
     return VKA_GWO_UPLOAD;
 }
 
+// May a landed opaque (GW_OPAQUE) re-check of this image be deferred to the next frame (vka_tex.c: the
+// caller records the range's seq in the image's gw_def_seq and queues it in g_gw_def, without advancing
+// gw_seen, so the write is re-verified — never dropped — once the frame it matched in is over)? Only for
+// opaque ranges: an explicit GW_COPY/GW_FILL/GW_UPDATE carries known bytes the caller would otherwise
+// upload now, so it is never deferred. Only without a retained Tier 1 copy (has_last_mem: the Tier 1
+// memcmp already proved/disproved this prepare). match_fr is the frame Tier 2 last proved the image
+// unchanged (0: never); cur_fr is this prepare's frame (vka_frame()+1). Pure (unit-tested).
+static inline int vka_gwo_should_defer_opaque(int is_opaque, int gw_skip_on, int has_last_mem, uint64_t match_fr, uint64_t cur_fr) {
+    return gw_skip_on && is_opaque && !has_last_mem && match_fr && match_fr == cur_fr;
+}
+
 // Adaptive Tier 2 hash backoff for large dynamic gw textures (vka_tex.c vka_tex_prepare, gated by
 // DM_VK_GW_UNCHANGED_SKIP): a texture whose storage hash mismatches on VKA_GWO_DYN_STREAK_TRIG consecutive
 // checks is no longer hashed in full every time a gw lands; it is re-uploaded unhashed (gw_hash_ok stays 0)

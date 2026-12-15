@@ -95,6 +95,17 @@ int main(void) {
     CHECK(vka_gwo_decide(0, 0, 0, 0, 0) == VKA_GWO_UPLOAD, "neither proof");
     CHECK(vka_gwo_decide(0, 1, 0, 0, 1) == VKA_GWO_UPLOAD, "hash_eq without hash_ok ignored");
 
+    // opaque deferral (vka_gwo_should_defer_opaque; vka_tex.c gw scan): only opaque, only skip-on, only
+    // without a Tier 1 copy, only in the very frame Tier 2 last proved the image unchanged
+    CHECK(vka_gwo_should_defer_opaque(1, 1, 0, 7, 7) == 1, "opaque + skip on + no last_mem + matched this frame: defer");
+    CHECK(vka_gwo_should_defer_opaque(0, 1, 0, 7, 7) == 0, "non-opaque (GW_COPY/GW_FILL/GW_UPDATE) never defers");
+    CHECK(vka_gwo_should_defer_opaque(1, 0, 0, 7, 7) == 0, "DM_VK_GW_UNCHANGED_SKIP=0 never defers");
+    CHECK(vka_gwo_should_defer_opaque(1, 1, 1, 7, 7) == 0, "has_last_mem (Tier 1 decides now) never defers");
+    CHECK(vka_gwo_should_defer_opaque(1, 1, 0, 0, 7) == 0, "never matched (match_fr 0) never defers");
+    CHECK(vka_gwo_should_defer_opaque(1, 1, 0, 6, 7) == 0, "matched in an earlier frame never defers");
+    CHECK(vka_gwo_should_defer_opaque(1, 1, 0, 7, 6) == 0, "match frame after cur (stale state) never defers");
+    CHECK(vka_gwo_should_defer_opaque(1, 1, 0, 0, 0) == 0, "frame 0 sentinel never defers");
+
     // Adaptive Tier 2 backoff (DM_VK_GW_UNCHANGED_SKIP, vka_gwo_dyn_*): schedule, eligibility, streak, state machine
     CHECK(VKA_GWO_DYN_MIN_BYTES == 65536, "dyn min bytes %d", VKA_GWO_DYN_MIN_BYTES);
     CHECK(VKA_GWO_DYN_STREAK_TRIG == 3, "dyn trigger %d", VKA_GWO_DYN_STREAK_TRIG);
