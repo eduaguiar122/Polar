@@ -501,6 +501,7 @@ final class GameSettings {
         DlcUi.row(a, g, options::add, again);       // DLC: bundled / companion / imported add-ons (DM_AOC_DIR)
         if (LinkPlay.has(id))
             options.add(new Ui.Setting(a, "🔗", Tx.s(R.string.game_link_play), v -> LinkPlay.dialog(a, g, again)).value(LinkPlay.label(a, id)).chevron(a));
+        options.add(new Ui.Setting(a, "📡", Tx.s(R.string.game_lan_play), v -> NetPlay.dialog(a, g, again)).value(NetPlay.label(a, id)).chevron(a));   // LAN play for every game (DM_NETWORK=lan); no lines until chosen here
         options.add(new Ui.Setting(a, "🌐", Tx.s(R.string.game_game_language), v -> language(a, g, again)).value(GameLanguage.label(Prefs.gameLang(a, id), "en-US")).chevron(a));   // not a tester's knob: with the game's options, never folded
         if (prof != null && prof.timeOfDay)   // the one global setting (Prefs.timeOverride → DM_TIME), here for a game whose day/night cycle follows the user clock
             options.add(new Ui.Setting(a, "🕒", Tx.s(R.string.common_time_of_day), v -> TimeOfDay.dialog(a, again)).value(TimeOfDay.label(a)).chevron(a));

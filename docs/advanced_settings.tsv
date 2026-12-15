@@ -40,6 +40,7 @@ DM_CHEATS_ON	developer	Packing			text			both
 DM_CHEATS_WINDOW	internal	Packing			text			both						Mac or iOS only	
 DM_CODEC_STATS	developer	Diagnostics			text			both							
 DM_CODEC_THREAD	developer	Performance			text			both							
+DM_CONTROL_NACP	developer	Game			text			both							
 DM_COOP	developer	Game			text			both							
 DM_COOP_INTERNET	developer	Game			text			both							
 DM_COOP_ROOM	developer	Game			text			both							
@@ -122,6 +123,7 @@ DM_KBD	developer	Game			text			both
 DM_KBD_PLAYER	internal	Game			text			both						Mac or iOS only	
 DM_KEYS	developer	Input			text			both							
 DM_LANG	advanced	Game	Game language		toggle			game		Game settings > Game language					
+DM_LAN_PEERS	developer	Game			text			both							
 DM_LAUNCHER	internal	Game			text			both						Mac or iOS only	
 DM_LINK_VTICK	internal	Game			text			both						Mac or iOS only	
 DM_LOADHASH	developer	Diagnostics			text			both							
@@ -166,6 +168,7 @@ DM_MTF_SKIP_EARLY	developer	Performance			text			both				0400D4201C6EA000
 DM_MTF_SKIP_LOG	developer	Performance			text			both				0400D4201C6EA000			
 DM_MTF_SKIP_MAX	developer	Performance			text			both				0400D4201C6EA000			
 DM_MTF_SKIP_TEST	developer	Performance			text			both				0400D4201C6EA000			
+DM_NETWORK	developer	Game			text			both							
 DM_NET_TRACE	developer	Diagnostics			text			both							
 DM_NICK	developer	Game			text			both							
 DM_NRO	developer	Game			text			both							

@@ -277,6 +277,12 @@
     <string name="game_its_cheats_leave_the_in">Its cheats leave the in-game panel from the next start. The game\'s own file stays.</string>
     <string name="game_join_a_world_hosted_in">Join a world hosted in Recompia on a PC. Enter the host\'s IPv4 address and, for Internet / Tailscale, its room code.</string>
     <string name="game_keep_running">Keep running</string>
+    <string name="game_lan_play">LAN play</string>
+    <string name="game_lan_play_same_wifi">LAN play - same Wi-Fi</string>
+    <string name="game_lan_play_intro">Play over your Wi-Fi network with other Polar phones: local wireless rooms and the game\'s own LAN mode. Enter the other players\' IPv4 addresses separated by commas; leave empty when your network allows broadcast. Applies at the game\'s next start. When both are set, LAN play overrides Link Play.</string>
+    <string name="game_lan_peers_hint">192.168.1.20, 192.168.1.21</string>
+    <string name="game_lan_peers_invalid">Enter IPv4 addresses separated by commas.</string>
+    <string name="game_could_not_save_lan_play">Could not save LAN play settings.</string>
     <string name="game_less_cpu_a_pass_on">Less CPU a pass on Qualcomm\'s driver</string>
     <string name="game_link_play">Link Play</string>
     <string name="game_looking_at_the_app_s">Looking at the app\'s storage…</string>

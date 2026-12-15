@@ -673,17 +673,31 @@ $(B)/t_android_spvpatch: t_android_spvpatch.c $(VKA)/vka_spvpatch.c $(VKA)/vka_s
 COOP_DIR ?= ../../third_party/pokopia-coop
 COOP_TEST_SRC = $(addprefix $(COOP_DIR)/coop_,ldn.c vnet.c mpnet.c plat.c auth.c disc.c)
 COOP_TEST_LIBS = $(if $(filter Darwin,$(shell uname -s)),-ldns_sd,)
-$(B)/t_net_eventfd: t_net_eventfd.c ../hle_net.c ../hle_coop.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_net_eventfd.c
-$(B)/t_net_loopback: t_net_loopback.c ../hle_net.c ../hle_offline.c ../hle_coop.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_net_loopback.c -lpthread
+NET_SRC = ../hle_net.c ../hle_net.h ../hle_net_backend.c ../hle_net_resolve.c ../net_socket.h ../hle_coop.h ../hle.h ../dm.h $(GAME_H)
+$(B)/t_net_eventfd: t_net_eventfd.c $(NET_SRC) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_net_eventfd.c ../hle_net_backend.c ../hle_net_resolve.c -lpthread
+$(B)/t_net_loopback: t_net_loopback.c ../hle_offline.c $(NET_SRC) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_net_loopback.c ../hle_net_backend.c ../hle_net_resolve.c -lpthread
 $(B)/t_net_coop: t_net_coop.c ../hle_net.c ../hle_offline.c ../hle_coop.c ../hle_coop.h ../hle.h ../dm.h $(GAME_H) $(COOP_TEST_SRC) | $(B)
-	$(CLANG) -O1 -g -Wall -Wno-unused-function -DNX_COOP_VENDOR=1 -I.. $(GINC) -I$(COOP_DIR) -o $@ t_net_coop.c $(COOP_TEST_SRC) $(COOP_TEST_LIBS)
-.PHONY: net-eventfd net-loopback net-coop
+	$(CLANG) -O1 -g -Wall -Wno-unused-function -DNX_COOP_VENDOR=1 -I.. $(GINC) -I$(COOP_DIR) -o $@ t_net_coop.c ../hle_net_backend.c ../hle_net_resolve.c $(COOP_TEST_SRC) $(COOP_TEST_LIBS)
+# Network mode (DM_NETWORK=lan / online): the guest's sockets on real loopback host sockets (t_net), and nn::ldn over the ldn_mitm transport (t_ldn).
+# These need a Linux/Android arm64 host (plat.h): CI cross-compiles them for aarch64 and runs them under qemu (CLANG/QEMU below); the default run does not include them.
+$(B)/t_net: t_net.c $(NET_SRC) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_net.c ../hle_net_backend.c ../hle_net_resolve.c -lpthread
+$(B)/t_ldn: t_ldn.c ../hle_ldn.c ../hle_coop.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_ldn.c -lpthread
+QEMU ?=
+.PHONY: net-eventfd net-loopback net-coop run-net
 net-eventfd: $(B)/t_net_eventfd
 	$(B)/t_net_eventfd
 net-loopback: $(B)/t_net_loopback
 	$(B)/t_net_loopback
+run-net: $(B)/t_net_loopback $(B)/t_net_eventfd $(B)/t_net $(B)/t_ldn
+	$(QEMU) $(B)/t_net_loopback
+	$(QEMU) $(B)/t_net_eventfd
+	$(QEMU) $(B)/t_net
+	$(QEMU) $(B)/t_net --online
+	$(QEMU) $(B)/t_ldn
 net-coop: $(B)/t_net_coop
 	$(B)/t_net_coop unset
 	$(B)/t_net_coop off
