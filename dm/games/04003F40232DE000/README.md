@@ -9,7 +9,7 @@ A Switch 2 game: update v196608, SDK 20.5.15 built for the Switch 2 (`Ounce`). K
 | `mem_reserve 0x270000000`, `app_pool 0x240000000` | [`game.tsv`](game.tsv) | Donkey Kong Bananza's 9 GB layout, as Pokopia's; not measured here. The NPDM declares no system resource |
 | `pad_layout full` | `game.tsv` | the camera is on the right stick |
 
-The rewritten modules take 62.5 MB, so the default `mem_used` (64 MB) covers them. The rewriter needs no cut for this build.
+The rewritten modules take 62.5 MB, so the default `mem_used` (64 MB) covers them. The rewriter applies one stub to this build: KTGL's compressed stream reader batches its parallel inflate tasks ([`patches.py`](patches.py) `MATCH_STUBS`, ported from upstream nxnative's engine rule), without which two large shader-package loads on fast storage overflow its 16,000-slot task slab and boot stops with a SIGSEGV at `main+0x289bc`.
 
 ## Files
 
@@ -39,6 +39,10 @@ The rewritten modules take 62.5 MB, so the default `mem_used` (64 MB) covers the
 ## Driving it on the Mac
 
 Run headless: `DM_WINDOW` set to anything, `0` too, opens a window, and a covered window takes the focus away (`oe focus state → 2`), which slows the display link to about once a second and holds `DM_CTL` screenshots. Shots of the 3840x2160 swap chain hold the 1920x1080 picture in its top-left quarter. From a new save: about 40 s to the settings screen, `A` (Next), `A` (Yes), `A` at the autosave notice, then the movies and cutscenes, `A` every 25 s or so; a tap of `Plus` does not skip. Zelda is in the field about 8 minutes after boot, and `LUp` walks. Presses during fades are lost. The work folder has `boot.sh`, `ctl.sh`, `see.sh`, `shaders.sh` and `to_field.sh`.
+
+## Android
+
+Bring-up (`readiness.tsv` `status bring-up`): the profile is in the APK, and nothing has been run with Polar on a phone yet. The same build runs on Android in Banana Native 0.3.54 (a6c6983) on a Galaxy S24 Ultra (Adreno 750) with Turnip, into gameplay; with Qualcomm's system driver it stopped in the driver's shader compiler (`libllvm-qgl.so`) after a compute pipeline was made. In that build the game renders its scene at 1600x900 and scales it to the 1920x1080 window with its own two compute passes (`b0fe425c26f12012`, `0ee13624ced0b38e`, 120x68 groups of 64x1x1). To check on Polar: Prepare from the `.nup`, the boot, the first field, the memory a run takes (the profile keeps Donkey Kong Bananza's 9 GB layout, not measured here), and both drivers.
 
 ## Open
 

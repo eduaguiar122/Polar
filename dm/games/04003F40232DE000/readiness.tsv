@@ -1,0 +1,7 @@
+# Hyrule Warriors: Age of Imprisonment (04003F40232DE000): profile complete (game.tsv + shader tables, tested on the Mac; the note's status); bring-up on Android is open.
+# A status row also marks the game as supported on Android: gradle.properties' nxGames builds every such profile into the APK (dm/tools/tests/test_android_games.py).
+
+status	bring-up
+
+# No rows for the phone's needs yet: no Android shader library of this game has been built or measured with Polar.
+# After a Prepare, run dm/tools/library_caps.py on its library folder and add the feature rows; the memory rows come from a measured run (the note).
