@@ -1,4 +1,4 @@
-# Builds the APK with the 45 games listed in .github/README.md; add a game by adding its ID to nxGames and its row to the player page.
+# Builds the APK with the games listed in .github/README.md; add a game by adding its ID to nxGames and its row to the player page.
 name: build-apk
 
 on:
